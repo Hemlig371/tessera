@@ -303,7 +303,9 @@ try {
   await request('DELETE', `/session/${session}`); session = undefined; await start();
   await until("document.documentElement.dataset.theme==='dark' && document.documentElement.dataset.density==='compact' && !!document.querySelector('[data-catalog=libraries] .catalog-list')");
   assert.equal(await execute("return getComputedStyle(document.documentElement).fontSize"),'22.5px');
-  await openLibrary('Native library'); await clickText('Открыть коллекцию «Native collection»'); await clickText('Форма');
+  await openLibrary('Native library');
+  await clickText('К коллекциям');
+  await clickText('Открыть коллекцию «Native collection»'); await clickText('Форма');
   await until("!!document.querySelector('.row-designer select')");
   await execute("const columns=document.querySelector('.row-designer select');columns.value='3';columns.dispatchEvent(new Event('change',{bubbles:true}));");
   await clickText('Сохранить настройку'); await until("!document.querySelector('[data-editor]')");

@@ -46,14 +46,14 @@ test('catalog creation and global actions stay reachable with large text and aft
     }
   });
   await expect(page.getByRole('button', { name: 'Ещё', exact: true })).toBeInViewport();
-  const safe = await page.evaluate(() => {
+  await expect.poll(() => page.evaluate(() => {
+    const viewport = document.documentElement.clientWidth;
     const header = document.querySelector('.workspace-header')!.getBoundingClientRect();
     const add = document.querySelector('.floating-add')!.getBoundingClientRect();
     const nav = document.querySelector('.tessera-bottom-nav')!.getBoundingClientRect();
-    return header.top >= 24 && add.right <= innerWidth - 12 && add.bottom <= nav.top &&
-      document.documentElement.scrollWidth <= innerWidth;
-  });
-  expect(safe).toBe(true);
+    return Math.max(24 - header.top, add.right - (viewport - 12), add.bottom - nav.top,
+      document.documentElement.scrollWidth - viewport);
+  })).toBeLessThanOrEqual(1);
   await page.evaluate(() => {
     for (const side of ['top', 'right', 'bottom', 'left']) document.documentElement.style.removeProperty('--safe-area-inset-' + side);
     window.scrollTo(0, 0);

@@ -1,4 +1,4 @@
-import { openConstructor, showList, captureToInbox, expectInboxCaptureReachable } from '../support/ui-actions';
+import { openConstructor, showList, captureToInbox, expectInboxCaptureReachable, openRecordAction } from '../support/ui-actions';
 import { test, expect } from '../support/e2e-test';
 
 test('safe Markdown capture, preview, configured move and editing retain the exact original', async ({ page }) => {
@@ -30,13 +30,13 @@ test('safe Markdown capture, preview, configured move and editing retain the exa
   await showList(page); await page.locator('.entry').filter({ hasText: /Привет/ }).click();
   await page.locator('.detail .markdown').getByRole('link', { name: 'ссылка', exact: true }).click();
   await expect(page.locator('html')).toHaveAttribute('data-acceptance-external', 'https://example.org/?a=1&b=2');
-  await page.getByRole('button', { name: 'Перенести в коллекцию', exact: true }).click();
+  await openRecordAction(page, 'Перенести в коллекцию');
   await page.getByLabel('Библиотека назначения').selectOption({ label: 'Заметки: Markdown (dev/CI)' });
   await page.getByLabel('Коллекция назначения').selectOption({ label: 'Заметки' });
   await expect(page.getByRole('textbox', { name: 'Название', exact: true })).toHaveValue('Привет ёж & мир');
   await expect(page.getByRole('textbox', { name: 'Текст', exact: true })).toHaveValue(original.slice(original.indexOf('\n')+1));
   await page.getByRole('button', { name: 'Сохранить', exact: true }).click(); await expect(page.locator('[data-editor]')).toHaveCount(0);
-  await page.locator('.detail summary').click(); await expect(page.locator('.detail .original-content')).toHaveText(original);
+  await page.locator('.detail summary').filter({hasText:'Исходное содержимое входящих'}).click(); await expect(page.locator('.detail .original-content')).toHaveText(original);
   const rows = async () => (await (await page.request.post('/__test-sqlite', { data: { op: 'query', sql: 'SELECT * FROM records WHERE collection_id=?', params: [scope.collection_id] } })).json()).value as { id: string; data: string }[];
   const moved = (await rows()).find(row => JSON.parse(row.data)[scope.primary_field_id] === 'Привет ёж & мир'); expect(moved).toBeDefined();
   expect(JSON.parse(moved!.data)[scope.primary_field_id]).toBe('Привет ёж & мир');

@@ -21,6 +21,11 @@ export async function openApplicationAction(page: Page, label: string) {
   await header.getByRole('button', {name: /^(Ещё|More options)$/}).click();
   await header.getByRole('menuitem', {name: label, exact: true}).click();
 }
+export async function openRecordAction(page: Page, label: string) {
+  const detail = page.locator('.detail');
+  await detail.getByRole('button', {name: /^(Ещё|More options)$/}).click();
+  await detail.getByRole('menuitem', {name: label, exact: true}).click();
+}
 export async function goToLibraries(page: Page) {
   // Constructor is an independent destination. Exit it before navigating
   // across libraries, as a person does via "Done, back to data".

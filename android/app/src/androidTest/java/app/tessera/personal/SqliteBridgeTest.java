@@ -117,16 +117,16 @@ public class SqliteBridgeTest {
             js(scenario, "[...document.querySelectorAll('[data-catalog=collections] .catalog-item')].find(button=>button.querySelector('.catalog-copy strong')?.textContent==='Задачи').click()");
             awaitJs(scenario, "!!document.querySelector('.split-button button:not(:disabled)')");
             js(scenario, "document.querySelector('.split-button button:last-child').click()");
-            awaitJs(scenario, "!!document.querySelector('[role=menuitem]')");
-            js(scenario, "[...document.querySelectorAll('[role=menuitem]')].find(button=>button.textContent==='Новый баг').click()");
+            awaitJs(scenario, "!!document.querySelector('.creation-menu [role=menuitem]')");
+            js(scenario, "[...document.querySelectorAll('.creation-menu [role=menuitem]')].find(button=>button.textContent==='Новый баг').click()");
             awaitJs(scenario, "!!document.querySelector('[data-editor] input[aria-label=Название]')");
             assertEquals("false", js(scenario, "!!document.querySelector('[data-editor] textarea')"));
             js(scenario, "(()=>{const input=document.querySelector('[data-editor] input[aria-label=Название]'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'Android preset draft'); input.dispatchEvent(new Event('input',{bubbles:true}));})()");
             UiDevice.getInstance(InstrumentationRegistry.getInstrumentation()).pressBack();
             awaitJs(scenario, "!document.querySelector('[data-editor]')");
             js(scenario, "document.querySelector('.split-button button:last-child').click()");
-            awaitJs(scenario, "!!document.querySelector('[role=menuitem]')");
-            js(scenario, "[...document.querySelectorAll('[role=menuitem]')].find(button=>button.textContent==='Новый баг').click()");
+            awaitJs(scenario, "!!document.querySelector('.creation-menu [role=menuitem]')");
+            js(scenario, "[...document.querySelectorAll('.creation-menu [role=menuitem]')].find(button=>button.textContent==='Новый баг').click()");
             awaitJs(scenario, "document.querySelector('[data-editor] input[aria-label=Название]')?.value==='Android preset draft' && !!document.querySelector('[data-editor] textarea')");
             assertEquals("\"Ошибка\"", js(scenario, "document.querySelector('[data-editor] input[aria-label=Тип]').value"));
             assertEquals("\"0\"", js(scenario, "document.querySelector('[data-editor] input[aria-label=Приоритет]').value"));
@@ -197,8 +197,7 @@ public class SqliteBridgeTest {
         String original = device.executeShellCommand("cmd uimode night");
         try (ActivityScenario<MainActivity> scenario = ActivityScenario.launch(MainActivity.class)) {
             awaitJs(scenario, "document.documentElement.dataset.acceptance === 'passed'", 900);
-            awaitJs(scenario, "[...document.querySelectorAll('button')].some(b=>b.textContent==='Оформление' && !b.disabled)");
-            js(scenario, "[...document.querySelectorAll('button')].find(b=>b.textContent==='Оформление').click()");
+            openMenuItem(scenario, ".workspace-header", "Оформление");
             awaitJs(scenario, "!!document.querySelector('[data-editor] select')");
             js(scenario, "(()=>{const controls=document.querySelectorAll('[data-editor] select'); for(const [i,value] of ['dark','compact','1.5','list'].entries()){controls[i].value=value;controls[i].dispatchEvent(new Event('change',{bubbles:true}));}})()");
             js(scenario, "[...document.querySelectorAll('[data-editor] button')].find(b=>b.textContent==='Сохранить оформление').click()");
@@ -206,7 +205,7 @@ public class SqliteBridgeTest {
             scenario.recreate();
             awaitJs(scenario, "document.documentElement.dataset.acceptance === 'passed'", 900);
             awaitJs(scenario, "document.documentElement.dataset.theme==='dark' && document.documentElement.dataset.density==='compact' && parseFloat(getComputedStyle(document.documentElement).fontSize)>=22.4 && !!document.querySelector('[data-catalog=libraries] .catalog-list')");
-            js(scenario, "[...document.querySelectorAll('button')].find(b=>b.textContent==='Оформление').click()");
+            openMenuItem(scenario, ".workspace-header", "Оформление");
             awaitJs(scenario, "!!document.querySelector('[data-editor] select')");
             js(scenario, "(()=>{const select=document.querySelector('[data-editor] select');select.value='system';select.dispatchEvent(new Event('change',{bubbles:true}));})()");
             js(scenario, "[...document.querySelectorAll('[data-editor] button')].find(b=>b.textContent==='Сохранить оформление').click()");
@@ -265,7 +264,7 @@ public class SqliteBridgeTest {
         awaitJs(scenario, "!!" + menu + " && !" + menu + ".disabled");
         js(scenario, menu + ".click()");
         String item = "[...document.querySelectorAll(" + JSONObject.quote(region + " [role=menuitem]:not(:disabled)") +
-            ")].find(button=>button.textContent.trim()===" + JSONObject.quote(action) + ")";
+            ")].find(button=>button.getClientRects().length>0 && button.textContent.trim()===" + JSONObject.quote(action) + ")";
         awaitJs(scenario, "!!(" + item + ")");
         js(scenario, "(" + item + ").click()");
     }
@@ -387,11 +386,15 @@ public class SqliteBridgeTest {
         }
     }
     private void openConstructor(ActivityScenario<MainActivity> scenario) throws Exception {
-        awaitJs(scenario, "!!document.querySelector('#constructor-toggle:not(:disabled)')");
-        if (!"true".equals(js(scenario, "document.querySelector('#constructor-toggle').getAttribute('aria-pressed')==='true'"))) {
-            js(scenario, "document.querySelector('#constructor-toggle').click()");
-            awaitJs(scenario, "document.querySelector('#constructor-toggle').getAttribute('aria-pressed')==='true'");
+        if (!"true".equals(js(scenario, "!!document.querySelector('.constructor-banner')"))) {
+            openMenuItem(scenario, ".workspace-header", "Конструктор");
+            awaitJs(scenario, "!!document.querySelector('.constructor-banner')");
         }
+    }
+    private void finishConstructor(ActivityScenario<MainActivity> scenario) throws Exception {
+        awaitJs(scenario, "!document.querySelector('[data-editor]') && !!document.querySelector('.constructor-banner button:not(:disabled)')");
+        js(scenario, "document.querySelector('.constructor-banner button').click()");
+        awaitJs(scenario, "!document.querySelector('.constructor-banner')");
     }
     private void configureNavigationStart(ActivityScenario<MainActivity> scenario, JSONObject scope) throws Exception {
         openConstructor(scenario);
@@ -401,9 +404,7 @@ public class SqliteBridgeTest {
         awaitJs(scenario, "document.querySelectorAll('[data-editor] select').length===4 && [...document.querySelectorAll('[data-editor] select')[2].options].some(o=>o.text==='Стартовый профиль')");
         js(scenario, "const profile=document.querySelectorAll('[data-editor] select')[2];profile.value=" + JSONObject.quote(scope.getString("profile_id")) + ";profile.dispatchEvent(new Event('change',{bubbles:true}));const layout=document.querySelectorAll('[data-editor] select')[3];layout.value='list';layout.dispatchEvent(new Event('change',{bubbles:true}))");
         js(scenario, "[...document.querySelectorAll('[data-editor] button')].find(b=>b.textContent==='Сохранить').click()");
-        awaitJs(scenario, "!document.querySelector('[data-editor]') && !document.querySelector('#constructor-toggle').disabled");
-        js(scenario, "document.querySelector('#constructor-toggle').click()");
-        awaitJs(scenario, "document.querySelector('#constructor-toggle').getAttribute('aria-pressed')==='false'");
+        finishConstructor(scenario);
     }
     @Test public void libraryShortcutIntentOpensConfiguredStartAndWaitsForCreationForm() throws Exception {
         var context = InstrumentationRegistry.getInstrumentation().getTargetContext();
@@ -414,7 +415,7 @@ public class SqliteBridgeTest {
             openCatalogTarget(scenario, "libraries", "Открыть библиотеку «Навигация (dev/CI)»");
             awaitJs(scenario, "!document.querySelector('#constructor-toggle').disabled && document.querySelector('h1')?.textContent!=='Библиотеки'");
             configureNavigationStart(scenario, scope);
-            js(scenario, "[...document.querySelectorAll('.topbar button')].find(b=>b.textContent==='Все библиотеки').click()");
+            openMenuItem(scenario, ".workspace-header", "Все библиотеки");
             awaitJs(scenario, "!!document.querySelector('[data-catalog=libraries]')");
             var intent = ExternalActionsPlugin.libraryIntent(context, scope.getString("library_id"));
             assertEquals(scope.getString("library_id"), intent.getStringExtra("tessera.library_id"));
@@ -476,18 +477,17 @@ public class SqliteBridgeTest {
             awaitJs(scenario, "document.querySelectorAll('[data-editor] select').length===4 && [...document.querySelectorAll('[data-editor] select')[2].options].some(o=>o.text==='Стартовый профиль')");
             js(scenario, "const profile=document.querySelectorAll('[data-editor] select')[2];profile.value=" + JSONObject.quote(scope.getString("profile_id")) + ";profile.dispatchEvent(new Event('change',{bubbles:true}));const layout=document.querySelectorAll('[data-editor] select')[3];layout.value='list';layout.dispatchEvent(new Event('change',{bubbles:true}))");
             js(scenario, "[...document.querySelectorAll('[data-editor] button')].find(b=>b.textContent==='Сохранить').click()");
-            awaitJs(scenario, "!document.querySelector('[data-editor]') && !!document.querySelector('[data-catalog=collections] .catalog-list') && !document.querySelector('#constructor-toggle').disabled");
-            js(scenario, "document.querySelector('#constructor-toggle').click()");
-            awaitJs(scenario, "document.querySelector('#constructor-toggle').getAttribute('aria-pressed')==='false'");
+            finishConstructor(scenario);
+            awaitJs(scenario, "!!document.querySelector('[data-catalog=collections] .catalog-list')");
             UiDevice.getInstance(InstrumentationRegistry.getInstrumentation()).pressBack();
             awaitJs(scenario, "!!document.querySelector('[data-catalog=libraries]')");
             openCatalogTarget(scenario, "libraries", "Открыть библиотеку «Навигация (dev/CI)»");
             awaitJs(scenario, "document.querySelector('.reference-view-chips [aria-pressed=true]')?.value===" + JSONObject.quote(scope.getString("profile_id")));
             awaitJs(scenario, "!!document.querySelector('.entry:not(:disabled)')");
             js(scenario, "document.querySelector('button[aria-label=\"Варианты создания\"]').click()");
-            awaitJs(scenario, "!!document.querySelector('[role=menu]')");
+            awaitJs(scenario, "!!document.querySelector('[role=menu]:not([hidden])')");
             UiDevice.getInstance(InstrumentationRegistry.getInstrumentation()).pressBack();
-            awaitJs(scenario, "!document.querySelector('[role=menu]') && !!document.querySelector('.entry') && !document.querySelector('[data-catalog=collections]')");
+            awaitJs(scenario, "!document.querySelector('[role=menu]:not([hidden])') && !!document.querySelector('.entry') && !document.querySelector('[data-catalog=collections]')");
             js(scenario, "document.querySelector('.entry').click()"); awaitJs(scenario, "!!document.querySelector('.detail')");
             UiDevice device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation());
             device.pressBack(); awaitJs(scenario, "!document.querySelector('.detail') && !!document.querySelector('.entry')");
@@ -515,7 +515,7 @@ public class SqliteBridgeTest {
             String profile = js(scenario, "document.querySelector('.reference-view-chips [aria-pressed=true]').value");
             js(scenario, "const row=[...document.querySelectorAll('.entry')].find(b=>b.textContent.includes('Материал 220'));row.focus();row.click()");
             awaitJs(scenario, "document.querySelector('.detail #record-title')?.textContent==='Материал 220'");
-            js(scenario, "[...document.querySelectorAll('.detail button')].find(b=>b.textContent==='Редактировать').click()");
+            js(scenario, "document.querySelector('.detail .reference-record-edit').click()");
             awaitJs(scenario, "!!document.querySelector('[data-editor] select[aria-label=Прочитано]:not(:disabled)')");
             js(scenario, "const input=document.querySelector('[data-editor] select[aria-label=Прочитано]');input.value=input.value==='true'?'false':'true';input.dispatchEvent(new Event('change',{bubbles:true}))");
             js(scenario, "[...document.querySelectorAll('[data-editor] button')].find(b=>b.textContent==='Сохранить').click()");

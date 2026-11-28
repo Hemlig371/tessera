@@ -3,7 +3,7 @@ import { test, expect } from '../support/e2e-test';
 import type { Entry } from '../../src/core/model';
 test('Notes creation drafts survive close/restart; existing edits and stale-form rejection leave the draft unchanged', async ({ page }) => {
   test.setTimeout(90000);
-  await page.goto('/'); await expect(page.locator('aside')).toBeVisible();
+  await page.goto('/'); await expect(page.locator('[data-catalog=libraries]')).toBeVisible();
   const request = async (data: object) => (await (await page.request.post('/__test-sqlite', { data })).json()).value as unknown;
   const scope = await request({ op: 'draft-seed' }) as { dataset_id: string; library_id: string; collection_id: string; primary_field_id: string; body_field_id: string };
   const path = `drafts/${scope.dataset_id}/${scope.library_id}/${scope.collection_id}.json`;
@@ -27,12 +27,14 @@ test('Notes creation drafts survive close/restart; existing edits and stale-form
   const originalFile = await bytes(); expect(originalFile).not.toBeNull();
   await page.reload(); await expect(page.locator('[data-editor]')).toHaveCount(0); await navigate();
   await expect(page.locator('[data-editor]')).toHaveCount(0);
-  await page.getByRole('button', { name: 'Темы', exact: true }).click();
+  await page.getByRole('button', { name: 'К коллекциям', exact: true }).click();
+  await page.getByRole('button', { name: 'Открыть коллекцию «Темы»', exact: true }).click();
   await expect(page.locator('[data-editor]')).toHaveCount(0);
   await showList(page); await page.getByRole('button', { name: '+ Новая запись', exact: true }).click();
   await expect(page.getByRole('textbox', { name: 'Название', exact: true })).toHaveValue('');
   await page.getByRole('textbox', { name: 'Название', exact: true }).fill('Черновик другой коллекции');
-  await closeCreation(); expect(await bytes()).toEqual(originalFile);
+  await closeCreation(); await expect(page.locator('[data-editor]')).toHaveCount(0);
+  expect(await bytes()).toEqual(originalFile);
   const existing = await request({ op: 'draft-existing', params: [scope.collection_id] }) as Entry;
   await page.reload(); await navigate(); await showList(page); await page.locator('.entry').click();
   await page.getByRole('button', { name: 'Редактировать', exact: true }).click();

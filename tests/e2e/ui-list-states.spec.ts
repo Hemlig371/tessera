@@ -19,8 +19,8 @@ test('a delayed failed list read shows loading and Retry, without claiming the c
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; }); let held = false;
   await page.route('**/__test-sqlite', async route => {
-    const sql = (route.request().postDataJSON() as { sql?: string }).sql;
-    if (!held && sql?.includes('FROM records r') && sql.includes('ORDER BY')) {
+    const {sql,params} = route.request().postDataJSON() as { sql?: string; params?: unknown[] };
+    if (!held && sql?.includes('FROM records r') && sql.includes('ORDER BY') && params?.includes(scope.collection_id)) {
       held = true; await gate;
       await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'readFailure' }) });
     } else await route.continue();

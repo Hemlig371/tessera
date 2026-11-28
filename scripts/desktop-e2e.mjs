@@ -34,9 +34,13 @@ async function clickText(text) {
     return;
   }
   const structureActions = ['Настройки библиотеки','Стартовый экран библиотеки','Настройки коллекции','Поля','Форма','Карточка','Список','Быстрая форма','Пресеты создания','Представления'];
+  const dataActions = ['+ Новая запись','Варианты создания','CSV','+ Во входящие','Все библиотеки','Глобальный поиск'];
+  if (dataActions.includes(text) || structureActions.includes(text)) {
+    await until("!document.querySelector('[data-editor]')");
+  }
   if (['+ Новая запись','Варианты создания','CSV', ...structureActions].includes(text) &&
       await execute("return !!document.querySelector('.detail .tessera-record-back')")) await clickText('К списку');
-  if (['+ Новая запись','Варианты создания','CSV','+ Во входящие','Все библиотеки','Глобальный поиск'].includes(text)) await leaveConstructor();
+  if (dataActions.includes(text)) await leaveConstructor();
   if (text === '+ Быстрая запись') {
     await clickText('Варианты создания');
     await clickText('Быстрая запись');

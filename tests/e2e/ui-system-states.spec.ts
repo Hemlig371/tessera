@@ -1,4 +1,4 @@
-import { openApplicationAction } from '../support/ui-actions';
+import { openApplicationAction, openRecordAction } from '../support/ui-actions';
 import { expect, test, type Page } from '../support/e2e-test';
 
 async function holdRead(page: Page, matches: (sql: string) => boolean) {
@@ -39,7 +39,7 @@ test('history and Trash distinguish a failed read from empty data, retry safely 
   const beforeHistory = await snapshot(page);
   const history = await holdRead(page, sql => sql.startsWith('SELECT * FROM record_versions WHERE record_id='));
   try {
-    await page.getByRole('button', { name: 'История записи', exact: true }).click();
+    await openRecordAction(page, 'История записи');
     await expect.poll(history.held).toBe(true);
     await expect(page.getByText('Загружаем историю…', { exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Обновить историю и запись', exact: true })).toBeDisabled();
@@ -53,9 +53,9 @@ test('history and Trash distinguish a failed read from empty data, retry safely 
     expect(await snapshot(page)).toEqual(beforeHistory);
   } finally { history.release(); }
   await page.keyboard.press('Escape');
-  await page.locator('.detail').getByRole('button', { name: 'Удалить', exact: true }).click();
+  await openRecordAction(page, 'Удалить');
   await expect(page.locator('.detail')).toHaveCount(0);
-  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await openApplicationAction(page, 'Настройки');
   await page.getByRole('button', { name: 'Корзина', exact: true }).click();
   await expect(page.locator(`[data-trash-id="${scope.record_id}"]`)).toHaveCount(1);
   await expect(page.getByRole('combobox', { name: 'Библиотека в корзине', exact: true })).toBeEnabled();

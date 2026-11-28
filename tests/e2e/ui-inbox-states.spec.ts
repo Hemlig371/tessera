@@ -1,4 +1,4 @@
-import { openApplicationAction, captureToInbox } from '../support/ui-actions';
+import { openApplicationAction, captureToInbox, openRecordAction } from '../support/ui-actions';
 import { expect, test, type Page } from '../support/e2e-test';
 
 async function holdFailure(page: Page, matches: (sql: string, params: unknown[]) => boolean) {
@@ -43,7 +43,7 @@ test('Inbox move waits for its destination, retries failed reads without writes 
   const before = await snapshot();
   expect(Object.values(JSON.parse(before[0].data))).toContain(original);
   await row.click(); await expect(page.locator('.detail #record-title')).toHaveText('Перенос после ошибки 🦔');
-  await page.getByRole('button', { name: 'Перенести в коллекцию', exact: true }).click();
+  await openRecordAction(page, 'Перенести в коллекцию');
   const target = page.getByRole('combobox', { name: 'Коллекция назначения', exact: true });
   const libraries = await holdFailure(page, (sql, params) => sql.includes('SELECT c.* FROM collections c JOIN libraries') && params[0] === scope.library_id);
   try {

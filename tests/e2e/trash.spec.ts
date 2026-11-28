@@ -1,4 +1,4 @@
-import { openApplicationAction, goToLibraries } from '../support/ui-actions';
+import { openApplicationAction, goToLibraries, openRecordAction } from '../support/ui-actions';
 import { expect, test, type Page } from '../support/e2e-test';
 import { nextHlc } from '../../src/core/hlc';
 type Scope = { library_id: string; library_name: string; record_id: string; collection_id: string };
@@ -29,7 +29,7 @@ test('mobile shared Trash filters libraries, restores, confirms purge, persists 
   await expect(page.locator('[data-catalog=libraries]')).toBeVisible();
   const first = await seed(page), second = await seed(page); await page.reload();
   for (const scope of [first, second]) {
-    await openRecord(page, scope); await page.locator('.detail').getByRole('button', { name: 'Удалить', exact: true }).click();
+    await openRecord(page, scope); await openRecordAction(page, 'Удалить');
     await expect(page.locator('.detail')).toHaveCount(0);
     await goToLibraries(page);
   }
@@ -73,7 +73,7 @@ test('mobile shared Trash filters libraries, restores, confirms purge, persists 
 test('expired records are purged on startup, a stale confirmation preserves concurrent changes', async ({ page }) => {
   await page.goto('/'); await expect(page.locator('[data-catalog=libraries]')).toBeVisible();
   const scope = await seed(page); await page.reload(); await openRecord(page, scope);
-  await page.locator('.detail').getByRole('button', { name: 'Удалить', exact: true }).click();
+  await openRecordAction(page, 'Удалить');
   await trash(page); await page.getByLabel('Срок хранения в корзине', { exact: true }).selectOption('7');
   await page.getByRole('button', { name: 'Сохранить срок хранения', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Сохранить срок хранения', exact: true })).toBeDisabled();

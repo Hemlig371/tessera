@@ -1,14 +1,15 @@
-import { captureToInbox } from '../support/ui-actions';
+import { captureToInbox, showList } from '../support/ui-actions';
 import { test, expect } from '../support/e2e-test';
 
 test('capture waits for its own field metadata before constructing a draft session', async ({ page }) => {
-  await page.goto('/'); await expect(page.locator('aside')).toBeVisible();
+  await page.goto('/'); await expect(page.locator('[data-catalog=libraries]')).toBeVisible();
   await page.getByRole('button', { name: 'Создать библиотеку', exact: true }).click();
   await page.getByRole('textbox', { name: 'Название библиотеки' }).fill('Metadata isolation');
   await page.getByRole('button', { name: 'Создать', exact: true }).click();
   await page.getByRole('button', { name: 'Создать коллекцию', exact: true }).click();
   await page.getByRole('textbox', { name: 'Название коллекции' }).fill('Other fields');
   await page.getByRole('button', { name: 'Создать', exact: true }).click();
+  await showList(page);
   await expect(page.getByRole('button', { name: '+ Новая запись', exact: true })).toBeEnabled();
   const response = await page.request.post('/__test-sqlite', { data: { op: 'inbox-context' } });
   expect(response.ok()).toBe(true); const inbox = (await response.json()).value as { id: string };

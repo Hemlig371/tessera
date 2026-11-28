@@ -3,7 +3,7 @@ import { openConstructor, showList, openApplicationAction } from '../support/ui-
 
 test('visual rows preserve cells while resizing/reordering; forms adapt and reveal collapsed required inputs', async ({ page }) => {
   test.setTimeout(90000);
-  await page.goto('/'); await expect(page.locator('aside')).toBeVisible();
+  await page.goto('/'); await expect(page.locator('[data-catalog=libraries]')).toBeVisible();
   await openApplicationAction(page, 'Оформление');
   await page.getByRole('combobox', { name: 'Размер текста', exact: true }).selectOption('1.5');
   await page.getByRole('button', { name: 'Сохранить оформление', exact: true }).click();
@@ -14,14 +14,17 @@ test('visual rows preserve cells while resizing/reordering; forms adapt and reve
   const before = await query('SELECT * FROM records WHERE collection_id=?', [scope.collection_id]);
   const versions = await query('SELECT v.* FROM record_versions v JOIN records r ON r.id=v.record_id WHERE r.collection_id=?', [scope.collection_id]);
   await page.reload();
-  await page.getByRole('button', { name: 'Заметки: строки (dev/CI)', exact: true }).click();
-  await page.getByRole('button', { name: 'Заметки', exact: true }).click();
+  await page.getByRole('button', { name: 'Открыть библиотеку «Заметки: строки (dev/CI)»', exact: true }).click();
+  await page.getByRole('button', { name: 'Открыть коллекцию «Заметки»', exact: true }).click();
   await page.locator('.entry').filter({ hasText: 'Компоновка исходная' }).click();
   await page.locator('.detail').getByRole('button', { name: 'Редактировать', exact: true }).click();
   await page.setViewportSize({ width: 844, height: 390 });
   await page.getByRole('button', { name: 'Сохранить', exact: true }).focus();
-  await page.keyboard.press('Shift+Tab'); await page.keyboard.press('Shift+Tab'); await page.keyboard.press('Shift+Tab');
   const markdownPreview = page.getByRole('button', { name: 'Предпросмотр Markdown', exact: true });
+  for (let step = 0; step < 10; step++) {
+    await page.keyboard.press('Shift+Tab');
+    if (await markdownPreview.evaluate(element => element === document.activeElement)) break;
+  }
   await expect(markdownPreview).toBeFocused();
   await expect.poll(() => markdownPreview.evaluate(element => {
     const control = element.getBoundingClientRect(), heading = document.querySelector('.editor-heading')!.getBoundingClientRect();
@@ -60,10 +63,10 @@ test('visual rows preserve cells while resizing/reordering; forms adapt and reve
   await title.fill('Колонки сохранены');
   await expect(dialog.getByRole('spinbutton', { name: 'Приоритет', exact: true })).toHaveValue('0');
   await expect(dialog.getByRole('combobox', { name: 'Избранное', exact: true })).toHaveValue('false');
-  await dialog.locator('summary').filter({ hasText: /^Текст$/ }).click();
+  await dialog.locator('.layout-cell > summary').filter({ hasText: /^Текст$/ }).click();
   await dialog.getByRole('textbox', { name: 'Текст', exact: true }).fill('**Тело**\nбез потери 🦔');
   await page.setViewportSize({ width: 1060, height: 900 });
-  await expect.poll(() => dialog.locator('.layout-row').first().evaluate(element => getComputedStyle(element).gridTemplateColumns.split(' ').length)).toBe(1);
+  await expect.poll(() => dialog.locator('.layout-row').first().evaluate(element => getComputedStyle(element).gridTemplateColumns.split(' ').length)).toBe(3);
   await expect(title).toHaveValue('Колонки сохранены');
   await page.setViewportSize({ width: 390, height: 844 });
   await expect.poll(() => dialog.locator('.layout-row').first().evaluate(element => getComputedStyle(element).gridTemplateColumns.split(' ').length)).toBe(1);
@@ -73,7 +76,7 @@ test('visual rows preserve cells while resizing/reordering; forms adapt and reve
   await expect(dialog).toHaveCount(0);
   expect(await query('SELECT * FROM records WHERE collection_id=?', [scope.collection_id])).toEqual(before);
   await showList(page); await page.getByRole('button', { name: '+ Новая запись', exact: true }).click();
-  await dialog.locator('summary').filter({ hasText: /^Текст$/ }).click();
+  await dialog.locator('.layout-cell > summary').filter({ hasText: /^Текст$/ }).click();
   await expect(dialog.getByRole('textbox', { name: 'Текст', exact: true })).toHaveValue('**Тело**\nбез потери 🦔');
   await dialog.getByRole('button', { name: 'Сохранить', exact: true }).click();
   await expect(dialog).toHaveCount(0);

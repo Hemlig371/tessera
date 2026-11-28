@@ -1,4 +1,4 @@
-import { openConstructor, expectInboxCaptureReachable } from '../support/ui-actions';
+import { openConstructor, expectInboxCaptureReachable, finishConstructor } from '../support/ui-actions';
 import { test, expect } from '../support/e2e-test';
 
 test('creation choices, quick/standard presets and defaults respect one shared creation draft', async ({ page }) => {
@@ -62,6 +62,7 @@ test('creation choices, quick/standard presets and defaults respect one shared c
   await type.getByRole('checkbox', { name: 'Предзаполнять поле' }).check();
   await type.getByRole('textbox', { name: 'Тип', exact: true }).fill('Работа');
   await page.getByRole('button', { name: 'Сохранить пресет', exact: true }).click(); await expect(page.locator('[data-editor]')).toHaveCount(0);
+  await finishConstructor(page);
   await alternatives.click(); await page.getByRole('menuitem', { name: 'Рабочая задача' }).click();
   await expect(page.getByRole('textbox', { name: 'Тип', exact: true })).toHaveValue('Работа');
   expect(await records()).toHaveLength(4);

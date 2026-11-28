@@ -1,9 +1,9 @@
-import { showList, captureToInbox, expectInboxCaptureReachable } from '../support/ui-actions';
+import { showList, captureToInbox, expectInboxCaptureReachable, openRecordAction, openApplicationAction, goToLibraries } from '../support/ui-actions';
 import { test, expect } from '../support/e2e-test';
 
 test('global capture and inbox move preserve one record; cancel never writes', async ({ page }) => {
   await page.goto('/');
-  await expect(page.locator('aside')).toBeVisible();
+  await expect(page.locator('[data-catalog=libraries]')).toBeVisible();
   const rows = async (sql: string, params: (string | number | null)[] = []) => {
     const response = await page.request.post('/__test-sqlite', { data: { op: 'query', sql, params } });
     return (await response.json()).value as Record<string, string | number | null>[];
@@ -21,16 +21,17 @@ test('global capture and inbox move preserve one record; cancel never writes', a
   const sourceId = source?.id;
   if (typeof sourceId !== 'string') throw new Error('Captured record was not found');
   const versions = await rows('SELECT * FROM record_versions WHERE record_id=?', [sourceId]);
+  await goToLibraries(page);
   await page.getByRole('button', { name: 'Создать библиотеку', exact: true }).click();
   await page.getByRole('textbox', { name: 'Название библиотеки' }).fill('Мои записи');
   await page.getByRole('button', { name: 'Создать', exact: true }).click();
   await page.getByRole('button', { name: 'Создать коллекцию', exact: true }).click();
   await page.getByRole('textbox', { name: 'Название коллекции' }).fill('Ссылки');
   await page.getByRole('button', { name: 'Создать', exact: true }).click();
-  await page.getByRole('button', { name: 'Входящие', exact: true }).click();
+  await showList(page); await openApplicationAction(page, 'Входящие');
   await showList(page); await page.locator('.entry').click();
   const chooseTarget = async () => {
-    await page.getByRole('button', { name: 'Перенести в коллекцию', exact: true }).click();
+    await openRecordAction(page, 'Перенести в коллекцию');
     await page.getByLabel('Библиотека назначения').selectOption({ label: 'Мои записи' });
     await page.getByLabel('Коллекция назначения').selectOption({ label: 'Ссылки' });
     await expect(page.getByRole('textbox', { name: 'Название', exact: true })).toHaveValue('Ссылка https://example.org/ 🦔');
@@ -49,12 +50,12 @@ test('global capture and inbox move preserve one record; cancel never writes', a
   expect(await rows('SELECT * FROM record_versions WHERE record_id=?', [sourceId])).toHaveLength(2);
   expect(await rows('SELECT id FROM records')).toHaveLength(before.length + 1);
   await page.reload();
-  await page.getByRole('button', { name: 'Мои записи', exact: true }).click();
-  await page.getByRole('button', { name: 'Ссылки', exact: true }).click();
+  await page.getByRole('button', { name: 'Открыть библиотеку «Мои записи»', exact: true }).click();
+  await page.getByRole('button', { name: 'Открыть коллекцию «Ссылки»', exact: true }).click();
   await expect(page.locator('.entry')).toContainText('Ссылка https://example.org/ 🦔');
   for (const language of ['ru', 'en']) {
     // The locale is still Russian until this iteration's selection is applied.
-    await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+    await openApplicationAction(page, 'Настройки');
     await page.getByRole('combobox', { name: 'Язык' }).selectOption(language);
     await page.locator('[data-editor] .editor-heading button').click();
     await expect(page.locator('[data-editor]')).toHaveCount(0);

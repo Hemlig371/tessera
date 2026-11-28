@@ -1,4 +1,4 @@
-import { openApplicationAction, goToLibraries, captureToInbox } from '../support/ui-actions';
+import { openApplicationAction, goToLibraries, captureToInbox, openRecordAction } from '../support/ui-actions';
 import { expect, test, type Page } from '../support/e2e-test';
 import { readFile } from 'node:fs/promises';
 type Scope = { library_name: string; library_id: string; collection_id: string; file_id: string; image_id: string };
@@ -55,6 +55,7 @@ test('creation draft keeps staged bytes across close/reload; Save binds once; ed
 test('exported bytes match, sole-copy deletion requires confirmation, wrong replacement is rejected and the original restores', async ({ page }) => {
   const scope = await seed(page), file = await create(page, scope), before = await snapshot(page);
   const item = page.locator(`[data-attachment-id="${file.id}"]`);
+  await item.getByRole('button', { name: 'Действия с файлом', exact: true }).click();
   const download = page.waitForEvent('download'); await item.getByRole('button', { name: 'Экспортировать копию', exact: true }).click();
   const exported = await download; expect(await readFile((await exported.path())!)).toEqual(bytes);
   await item.getByRole('button', { name: 'Удалить локальную копию', exact: true }).click();
@@ -80,10 +81,12 @@ test('small image preview is inert, settings persist and record purge removes at
   await page.locator('[data-editor]').getByRole('button', { name: 'Сохранить', exact: true }).click(); await expect(page.locator('[data-editor]')).toHaveCount(0);
   await page.locator('.entry').filter({ hasText: 'Изображение' }).click();
   const image = page.locator('.detail [data-attachment-id]'), id = await image.getAttribute('data-attachment-id');
+  await image.getByRole('button', { name: 'Действия с файлом', exact: true }).click();
   await image.getByRole('button', { name: 'Показать изображение', exact: true }).click();
   await expect(image.getByRole('img', { name: 'Фото.png' })).toHaveAttribute('src', /^blob:/); await expect(image.locator('script,iframe')).toHaveCount(0);
-  await page.locator('.detail').getByRole('button', { name: 'Удалить', exact: true }).click(); await expect(page.locator('.detail')).toHaveCount(0);
-  await page.getByRole('button', { name: 'Корзина', exact: true }).click();
+  await openRecordAction(page, 'Удалить');
+  await expect(page.locator('.detail')).toHaveCount(0);
+  await openApplicationAction(page, 'Корзина');
   const row = page.locator('.trash-list > li').filter({ hasText: 'Изображение' });
   await row.getByRole('button', { name: 'Удалить окончательно', exact: true }).click(); await row.getByRole('button', { name: 'Подтвердить окончательное удаление', exact: true }).click();
   await expect(row).toHaveCount(0); expect(await rows(page, `SELECT name,purged FROM attachments WHERE id='${id}'`)).toEqual([{ name: '', purged: 1 }]);
@@ -107,7 +110,7 @@ test('Inbox file stays usable after moving to a different field schema and after
   await expect(page.getByText('Копия на этом устройстве', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Сохранить', exact: true }).click(); await expect(page.locator('[data-editor]')).toHaveCount(0);
   await page.locator('.entry').filter({ hasText: 'Входящий документ' }).click();
-  await page.getByRole('button', { name: 'Перенести в коллекцию', exact: true }).click();
+  await openRecordAction(page, 'Перенести в коллекцию');
   await page.getByLabel('Библиотека назначения').selectOption(scope.library_id);
   await page.getByLabel('Коллекция назначения').selectOption(scope.collection_id);
   await page.getByRole('button', { name: 'Сохранить', exact: true }).click(); await expect(page.locator('[data-editor]')).toHaveCount(0);
@@ -118,6 +121,7 @@ test('Inbox file stays usable after moving to a different field schema and after
   await page.locator('.entry').filter({ hasText: 'Входящий документ' }).click();
   const retained = page.getByRole('region', { name: 'Вложения из прежних полей', exact: true });
   await expect(retained.getByText(filename, { exact: true })).toBeVisible();
+  await retained.getByRole('button', { name: 'Действия с файлом', exact: true }).click();
   const download = page.waitForEvent('download'); await retained.getByRole('button', { name: 'Экспортировать копию', exact: true }).click();
   expect(await readFile((await (await download).path())!)).toEqual(bytes);
 });

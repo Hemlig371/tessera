@@ -1,0 +1,15 @@
+import {Capacitor,registerPlugin} from '@capacitor/core';
+import {invoke} from '@tauri-apps/api/core';
+import {b64,un64,type Entry,type Files} from '../core/folder-sync';
+const mobile=Capacitor.getPlatform()==='android';
+const native=registerPlugin<{
+  io(args:object):Promise<{value:unknown}>;current():Promise<{path?:string}>; choose():Promise<{path?:string}>
+}>('WorkspaceFolder');
+async function io<T>(op:string,path='',data:string|null=null,expected:string|null=null):Promise<T>{
+  const args={op,path,data,expected};
+  return mobile?(await native.io(args)).value as T:invoke<T>('workspace_io',args);
+}
+export const currentFolder=async()=>mobile?(await native.current()).path:await io<string>('current');
+export const chooseFolder=async()=>mobile?(await native.choose()).path:await invoke<string|null>('workspace_choose');
+export const files:Files={list:()=>io<Entry[]>('list'),read:async path=>un64(await io<string>('read',path)),
+  write:(path,data,expected)=>io('write',path,b64(data),expected),mkdir:path=>io('mkdir',path),remove:(path,expected)=>io('remove',path,null,expected)};

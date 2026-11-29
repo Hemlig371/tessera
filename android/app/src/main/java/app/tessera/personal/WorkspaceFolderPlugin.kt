@@ -19,6 +19,19 @@ class WorkspaceFolderPlugin : Plugin() {
     private val resolver get() = context.contentResolver
     private val access = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
 
+    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    @PluginMethod fun io(call: PluginCall) {
+        worker.execute {
+            try {
+                val tree = Uri.parse(requireNotNull(settings.getString("tree", null)))
+                val result = WorkspaceDocuments(context,tree).run(requireNotNull(call.getString("op")),
+                    call.getString("path") ?: "",call.getString("data"),call.getString("expected"))
+                call.resolve(JSObject().put("value",result))
+            } catch (_:Exception) { call.reject("workspaceUnavailable") }
+        }
+    }
+    override fun handleOnDestroy() { worker.shutdown(); super.handleOnDestroy() }
+
     private fun folder(uri: Uri): JSObject {
         require(uri.authority == "com.android.externalstorage.documents")
         val id = DocumentsContract.getTreeDocumentId(uri)

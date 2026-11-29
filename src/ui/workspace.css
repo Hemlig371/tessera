@@ -7,3 +7,4 @@ section {margin-top:2rem;padding:1.5rem;border:1px solid color-mix(in srgb,Canva
 h1 {font-size:1.15rem;margin:0 0 1rem}
 p {overflow-wrap:anywhere}
 button {border:0;background:#307443;color:white;padding:12px 18px;border-radius:12px;font:inherit;cursor:pointer}
+fieldset{border:0;margin:0;padding:0;min-width:0}.fields{display:grid;gap:1rem;margin-top:1.5rem}label{display:grid;gap:.45rem}input{font:inherit;padding:.7rem;border-radius:.5rem;border:1px solid GrayText;width:100%;box-sizing:border-box}.sync{margin-top:1.5rem}button:disabled{opacity:.55}

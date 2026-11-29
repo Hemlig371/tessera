@@ -3867,6 +3867,7 @@ dependencies = [
 name = "tessera"
 version = "0.24.0"
 dependencies = [
+ "base64 0.21.7",
  "serde_json",
  "sha2",
  "tauri",

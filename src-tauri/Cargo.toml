@@ -20,5 +20,5 @@ url = "=2.5.8"
 
 sha2 = "=0.10.9"
 
-[dev-dependencies]
+base64 = "=0.21.7"
 tempfile = "3"

@@ -26,6 +26,22 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build:android
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          script: |
+            adb install android/app/build/outputs/apk/debug/app-debug.apk
+            adb shell am start -W app.tessera.personal/.MainActivity
+            sleep 8
+            adb shell pidof app.tessera.personal
+            adb shell uiautomator dump /sdcard/window.xml
+            adb shell cat /sdcard/window.xml | grep 'Рабочая папка'
       - uses: actions/upload-artifact@v4
         with:
           name: tessera-android-debug

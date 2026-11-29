@@ -1,0 +1,60 @@
+name: Workspace Desktop
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            bundle: nsis
+            artifact: windows
+          - os: macos-latest
+            bundle: dmg
+            artifact: macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 24, cache: npm}
+      - run: npm ci
+      - run: npm run build:desktop -- --bundles ${{ matrix.bundle }}
+      - run: npm test
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+      - name: Install and launch Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
+          $location = Join-Path $env:RUNNER_TEMP TesseraTest
+          $install = Start-Process $installer.FullName -ArgumentList "/S","/D=$location" -PassThru -Wait
+          if ($install.ExitCode -ne 0) { throw "Installation failed" }
+          $exe = Get-ChildItem $location -Recurse -Filter tessera.exe | Select-Object -First 1
+          $app = Start-Process $exe.FullName -PassThru
+          Start-Sleep -Seconds 8
+          if ($app.HasExited) { throw "Application exited" }
+          Stop-Process -Id $app.Id
+      - name: Mount and launch macOS application
+        if: runner.os == 'macOS'
+        run: |
+          volume="$RUNNER_TEMP/tessera-mount"
+          mkdir -p "$volume"
+          hdiutil attach src-tauri/target/release/bundle/dmg/*.dmg -readonly -nobrowse -mountpoint "$volume"
+          app=$(find "$volume" -maxdepth 1 -name '*.app' | head -1)
+          test -d "$app"
+          "$app/Contents/MacOS/tessera" &
+          pid=$!
+          sleep 8
+          kill -0 "$pid"
+          kill "$pid"
+          wait "$pid" || true
+          hdiutil detach "$volume"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tessera-${{ matrix.artifact }}
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/dmg/*.dmg
+          if-no-files-found: error

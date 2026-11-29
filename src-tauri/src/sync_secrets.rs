@@ -2,7 +2,7 @@ use std::ffi::c_void;
 
 fn target(name: &str) -> Result<String, String> {
     if !matches!(name, "group-key" | "mail-credentials") { return Err("invalidSyncSecret".into()); }
-    Ok(format!("app.tessera.personal.sync.v1.{name}"))
+    Ok(format!("app.tessera.personal.workspace.v1.{name}"))
 }
 
 #[cfg(windows)]

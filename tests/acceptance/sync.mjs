@@ -1,5 +1,6 @@
 // Drive the compiled application with two isolated browser profiles and real
 // temporary directories. Only OS dialogs, keychains and mail delivery are adapters.
+import {tlsMail} from './tls-mail.mjs';
 import {chromium} from 'playwright';
 import {mkdtemp,mkdir,writeFile,readFile,readdir,stat,rm,unlink,rmdir} from 'node:fs/promises';
 import {createHash,randomBytes} from 'node:crypto';
@@ -19,6 +20,7 @@ const server=createServer(async(req,res)=>{
 });
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||undefined,args:['--no-sandbox']});
+const tls=process.env.TESSERA_TEST_CA?tlsMail(temp,process.env.TESSERA_TEST_CA):null;
 const messages=[];
 let cutoff=Infinity;
 async function device(name){
@@ -28,8 +30,9 @@ async function device(name){
     if(cmd==='workspace_choose')return dir;
     if(cmd==='sync_secret_load')return secrets.get(arg.name)||null;
     if(cmd==='sync_secret_store'){secrets.set(arg.name,arg.value);return;}
-    if(cmd==='sync_mail_send'){messages.push({uid:messages.length+1,source:arg.args.source,payload:arg.args.payload});return;}
+    if(cmd==='sync_mail_send'){if(tls)await tls.send(arg.args);messages.push({uid:messages.length+1,source:arg.args.source,payload:arg.args.payload});return;}
     if(cmd==='sync_mail_fetch'){
+      if(tls)return tls.fetch(arg.args.afterUid,cutoff);
       const batch=messages.filter(m=>m.uid>arg.args.afterUid&&m.uid<=cutoff).slice(0,arg.args.limit);
       return {uidValidity:'1',lastFetchedUid:String(batch.at(-1)?.uid??arg.args.afterUid),messages:batch};
     }

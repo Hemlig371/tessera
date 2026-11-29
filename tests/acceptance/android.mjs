@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 const adb=(...args)=>execFileSync('adb',args,{encoding:'utf8'}).trim();
 const pid=adb('shell','pidof','app.tessera.personal');
 adb('forward','tcp:9222','localabstract:webview_devtools_remote_'+pid);
-const browser=await chromium.connectOverCDP('http://127.0.0.1:9222');
+const browser=await chromium.connectOverCDP('http://127.0.0.1:9222',{noDefaults:true});
 try{
   const page=browser.contexts()[0].pages()[0];assert.ok(page);
   await page.getByRole('heading',{name:'Рабочая папка'}).waitFor({timeout:30000}).catch(async e=>{

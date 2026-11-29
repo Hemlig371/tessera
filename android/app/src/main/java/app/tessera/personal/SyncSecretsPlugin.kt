@@ -17,9 +17,9 @@ import javax.crypto.spec.GCMParameterSpec
 /** Secrets are encrypted with a non-exportable Android Keystore key, never put in SQLite. */
 @CapacitorPlugin(name = "SyncSecrets")
 class SyncSecretsPlugin : Plugin() {
-    private val alias = "tessera.sync.secrets.v1"
+    private val alias = "tessera.workspace.secrets.v1"
     private val names = setOf("group-key", "mail-credentials")
-    private val prefs get() = context.getSharedPreferences("tessera.sync.sealed", 0)
+    private val prefs get() = context.getSharedPreferences("tessera.workspace.sealed", 0)
 
     private fun key(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore")

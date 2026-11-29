@@ -51,6 +51,8 @@ jobs:
           } elseif ($quick.ExitCode -ne 0) {
             throw "One-shot sync failed to launch"
           }
+          node tests/acceptance/desktop-installed.mjs $exe.FullName
+          if ($LASTEXITCODE -ne 0) { throw "Installed sync acceptance failed" }
       - name: Mount and launch macOS application
         if: runner.os == 'macOS'
         run: |
@@ -65,7 +67,7 @@ jobs:
           kill -0 "$pid"
           kill "$pid"
           wait "$pid" || true
-          node tests/acceptance/macos-installed.mjs "$app/Contents/MacOS/tessera"
+          node tests/acceptance/desktop-installed.mjs "$app/Contents/MacOS/tessera"
           hdiutil detach "$volume"
       - uses: actions/upload-artifact@v4
         with:

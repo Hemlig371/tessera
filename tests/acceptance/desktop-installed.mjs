@@ -1,18 +1,24 @@
 import assert from 'node:assert/strict';
 import {execFileSync,spawn} from 'node:child_process';
-import {randomBytes} from 'node:crypto';
+import {randomBytes,X509Certificate} from 'node:crypto';
 import {mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises';
 import {createServer,connect} from 'node:net';
 import {homedir,tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join,toNamespacedPath} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 
-assert.equal(process.platform,'darwin');
+const windows=process.platform==='win32';
+assert.ok(windows||process.platform==='darwin');
 assert.equal(process.env.GITHUB_ACTIONS,'true');
 const binary=process.argv[2];
 assert.ok(binary);
 const dir=await mkdtemp(join(tmpdir(),'tessera-installed-'));
-const profile=join(homedir(),'Library','Application Support','app.tessera.personal');
+const profile=join(windows?process.env.APPDATA:join(homedir(),'Library','Application Support'),'app.tessera.personal');
+const curlPath=windows?join(process.env.SystemRoot,'System32','curl.exe'):'/usr/bin/curl';
+const vault=fileURLToPath(new URL('./windows-vault.ps1',import.meta.url));
+const ps=(...args)=>execFileSync('powershell.exe',['-NoProfile','-NonInteractive',...args],{stdio:'ignore'});
+let thumbprint;
 const config=join(profile,'workspace.path');
 const prior=await readFile(config).catch(error=>{if(error.code==='ENOENT')return null;throw error;});
 const cert=join(dir,'cert.pem'), store=join(dir,'server.p12'), jar=join(dir,'greenmail.jar');
@@ -38,6 +44,10 @@ try{
     'SAN=dns:localhost,dns:smtp.mail.ru,dns:imap.mail.ru','-keyalg','RSA','-storetype','PKCS12',
     '-keystore',store,'-storepass','changeit','-validity','2'],{stdio:'ignore'});
   execFileSync('keytool',['-exportcert','-rfc','-keystore',store,'-alias','server','-storepass','changeit','-file',cert],{stdio:'ignore'});
+  if(windows){
+    thumbprint=new X509Certificate(await readFile(cert)).fingerprint.replaceAll(':','');
+    ps('-Command',"Import-Certificate -FilePath '"+cert.replaceAll("'","''")+"' -CertStoreLocation Cert:\\CurrentUser\\Root | Out-Null");
+  }
   const download=await fetch('https://repo.maven.apache.org/maven2/com/icegreen/greenmail-standalone/2.1.15/greenmail-standalone-2.1.15.jar');
   assert.ok(download.ok);
   await writeFile(jar,new Uint8Array(await download.arrayBuffer()));
@@ -83,7 +93,8 @@ try{
     ['group-key','tessera-workspace:1:'+randomBytes(32).toString('base64')],
   ]){
     const target='app.tessera.personal.workspace.v1.'+name;
-    execFileSync('security',['add-generic-password','-a','tessera','-s',target,'-w',value,'-T',binary],{stdio:'ignore'});
+    if(windows)execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',vault,'store',target],{input:value,stdio:['pipe','ignore','ignore']});
+    else execFileSync('security',['add-generic-password','-a','tessera','-s',target,'-w',value,'-T',binary],{stdio:'ignore'});
     targets.push(target);
   }
   await mkdir(profile,{recursive:true});
@@ -91,25 +102,29 @@ try{
   await mkdir(left);await mkdir(right);
   const data=randomBytes(614400);
   await writeFile(join(left,'fixture.bin'),data);
-  await writeFile(config,await realpath(left));
+  await writeFile(config,toNamespacedPath(await realpath(left)));
   app=spawn(binary,['--sync'],{env,stdio:'ignore'});
-  const mail=()=>execFileSync('/usr/bin/curl',['--disable','--noproxy','*','--silent','--fail','--max-time','4',
+  const mail=()=>execFileSync(curlPath,['--disable','--noproxy','*','--silent','--fail','--max-time','4',
     '--cacert',cert,'--user',address+':'+password,'--request','UID SEARCH HEADER X-Tessera-Wire 2','imaps://localhost:3993/INBOX'],{encoding:'utf8'});
-  await waitFor(()=>/\* SEARCH \d/.test(mail()),'Packaged macOS app did not deliver mail');
+  await waitFor(()=>/\* SEARCH \d/.test(mail()),'Packaged desktop app did not deliver mail');
   await stop(app);
-  await writeFile(config,await realpath(right));
+  await writeFile(config,toNamespacedPath(await realpath(right)));
   app=spawn(binary,['--sync'],{env,stdio:'ignore'});
   await waitFor(async()=>{
     const actual=await readFile(join(right,'fixture.bin')).catch(error=>{if(error.code==='ENOENT')return null;throw error;});
     return actual?.equals(data);
-  },'Packaged macOS app did not restore the exact file');
-  console.log('Packaged macOS app passed a binary round trip through isolated SMTPS and IMAPS.');
+  },'Packaged desktop app did not restore the exact file');
+  console.log('Packaged desktop app passed a binary round trip through isolated SMTPS and IMAPS.');
 }finally{
   await stop(app);
   for(const socket of sockets)socket.destroy();
   if(proxy)await new Promise(resolve=>proxy.close(resolve));
   await stop(server);
-  for(const target of targets)execFileSync('security',['delete-generic-password','-a','tessera','-s',target],{stdio:'ignore'});
+  for(const target of targets){
+    if(windows)ps('-ExecutionPolicy','Bypass','-File',vault,'remove',target);
+    else execFileSync('security',['delete-generic-password','-a','tessera','-s',target],{stdio:'ignore'});
+  }
+  if(thumbprint)ps('-Command','Remove-Item Cert:\\CurrentUser\\Root\\'+thumbprint+' -ErrorAction SilentlyContinue');
   if(prior===null)await rm(config,{force:true});
   else await writeFile(config,prior);
   await rm(dir,{recursive:true,force:true});

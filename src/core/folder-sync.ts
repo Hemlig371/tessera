@@ -47,14 +47,18 @@ export function conflictPath(path:string,id:string) {
 }
 async function scan(files:Files,limit:number){
   const listing=await files.list();
-  const rules=listing.some(e=>e.path==='.tesseraignore')?new TextDecoder().decode(await files.read('.tesseraignore')):'';
+  const rules=listing.some(e=>e.path==='.tesseraignore'&&!e.dir)?new TextDecoder().decode(await files.read('.tesseraignore')):'';
   const excluded=exclusions(rules);
   const oversized=new Set(listing.filter(row=>!row.dir && row.size>limit).map(row=>row.path));
-  const ignore=(path:string)=>excluded(path)||oversized.has(path)||path.split('/').some(name=>
-    /^\.tessera-(?:recovery-|stage-|[0-9a-f-]{36}\.(?:tmp|bak)$)/i.test(name));
+  const ignoreWithRules=(text:string)=>{
+    const matches=exclusions(text);
+    return (path:string)=>matches(path)||oversized.has(path)||path.split('/').some(name=>
+      /^\.tessera-(?:recovery-|stage-|[0-9a-f-]{36}\.(?:tmp|bak)$)/i.test(name));
+  };
+  const ignore=ignoreWithRules(rules);
   const present=new Set(listing.map(e=>e.path));
   const skipped=listing.filter(row=>oversized.has(row.path) && !excluded(row.path)).length;
-  return {listing,rules,ignore,present,skipped};
+  return {listing,rules,ignore,ignoreWithRules,present,skipped};
 }
 export async function hasLocalChanges(files:Files,state:Pick<State,'known'|'outgoing'>,limit:number,signal?:AbortSignal){
   const {listing,ignore,present}=await scan(files,limit);
@@ -74,7 +78,7 @@ export async function hasLocalChanges(files:Files,state:Pick<State,'known'|'outg
 }
 export async function collect(files:Files,state:State,limit:number,full:boolean,
   send:(batch:readonly Transfer[])=>Promise<void>,save:()=>Promise<void>) {
-  const {listing,rules,ignore,present,skipped:oversized}=await scan(files,limit);
+  const {listing,rules,ignore,ignoreWithRules,present,skipped:oversized}=await scan(files,limit);
   let skipped=oversized;
   const outgoing=state.outgoing??={};
   const batch:Transfer[]=[];
@@ -133,7 +137,7 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
     await publish(row.path,row.dir?'dir':'file',row.dir?'':await digest(bytes),row.time,bytes);
   }
   await flush();
-  return {ignore,skipped,rules};
+  return {ignore,ignoreWithRules,skipped,rules};
 }
 export async function apply(files:Files,state:State,e:Operation,bytes:Uint8Array<ArrayBuffer>){
   if(!safePath(e.path))throw Error('unsupportedPath');

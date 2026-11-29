@@ -212,6 +212,14 @@ try{
       assert.match(await sync(right),/Обновлено: 0 · Удалено: 0 · Конфликтов: 0$/);
       assert.equal(await readFile(join(right.dir,name),'utf8'),'replacement after interruption');
     }
+    await writeFile(join(left.dir,'private-history.local'),'history before the rule');
+    await sync(left);
+    await writeFile(join(left.dir,'.tesseraignore'),'*.tmp\n*.local');
+    await sync(left);
+    await sync(right);
+    assert.ok(!(await readdir(right.dir)).includes('private-history.local'));
+    assert.equal(await readFile(join(right.dir,'.tesseraignore'),'utf8'),'*.tmp\n*.local');
+
     const reordered=join(left.dir,'reordered.txt');
     const first=messages.length;
     await writeFile(reordered,'obsolete bytes');

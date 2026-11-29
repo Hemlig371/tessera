@@ -88,7 +88,7 @@ export async function synchronize(folder:string,address:string,password:string,i
     let sent=0;
     const applied={updated:0,removed:0,conflict:0};
     const record=(outcome:Awaited<ReturnType<typeof apply>>)=>{if(outcome&&outcome!=='deferred')applied[outcome]++;};
-    const {ignore,skipped,rules}=await collect(files,state,limit,full,async batch=>{
+    const {ignore:initialIgnore,ignoreWithRules,skipped,rules}=await collect(files,state,limit,full,async batch=>{
       await sendBatch(key,batch,async wire=>{
         progress('Отправка пакета');
         await sendWorkspacePacket(account,batchSource,wire);
@@ -97,6 +97,7 @@ export async function synchronize(folder:string,address:string,password:string,i
     },save);
     const policy=JSON.stringify([rules,limit]);
     if(state.policy!==policy){state.cursor=0;state.policy=policy;await save();}
+    let ignore=initialIgnore;
     let excluded=skipped;
     function retireParts(id:string,stagedKeys:string[]){
       for(const format of mailFormats){
@@ -161,24 +162,52 @@ export async function synchronize(folder:string,address:string,password:string,i
         }
       }
       await save();
-      await applyDeferredRemovals(files,state,ignore,record,save);
+      if(event.path!=='.tesseraignore')await applyDeferredRemovals(files,state,ignore,record,save);
       for(const stagedKey of stagedKeys)await storeValue(db,stagedKey,'delete');
       if(wasWaiting)await storeValue(db,waitingKey,'delete');
     }
+    // Discover incoming rules before materializing any other files from this mailbox snapshot.
+    let scanned=state.cursor;
     for(;;){
       progress('Проверка входящих писем');
-      const page=await fetchWorkspacePage(account,state.cursor);
-      if(state.validity!==null && state.validity!==page.uidValidity){state.cursor=0;state.validity=page.uidValidity;await save();continue;}
+      const page=await fetchWorkspacePage(account,scanned);
+      if(state.validity!==null&&state.validity!==page.uidValidity){
+        scanned=0;state.cursor=0;state.validity=page.uidValidity;await save();continue;
+      }
       state.validity=page.uidValidity;
       for(const item of page.messages){
         const format=formats.get(item.source);
         if(format===undefined)continue;
-        for(const packet of await readMessage(item,key,format))await receive(item,packet,format);
+        for(const packet of await readMessage(item,key,format)){
+          if(packet.event.path==='.tesseraignore')await receive(item,packet,format);
+        }
       }
       const next=Number(page.lastFetchedUid);
-      if(!Number.isSafeInteger(next)||next<state.cursor)throw Error('invalidCursor');
-      if(next===state.cursor)break;
-      state.cursor=next;await save();
+      if(!Number.isSafeInteger(next)||next<scanned)throw Error('invalidCursor');
+      if(next===scanned)break;
+      scanned=next;
+    }
+    const updatedRules=await files.kind('.tesseraignore')==='file'?decoder.decode(await files.read('.tesseraignore')):'';
+    if(updatedRules!==rules){
+      ignore=ignoreWithRules(updatedRules);
+      state.policy=JSON.stringify([updatedRules,limit]);
+      state.cursor=0;
+      await save();
+    }
+    while(state.cursor<scanned){
+      const page=await fetchWorkspacePage(account,state.cursor);
+      if(page.uidValidity!==state.validity)throw Error('mailboxChanged');
+      for(const item of page.messages){
+        if(item.uid>scanned)continue;
+        const format=formats.get(item.source);
+        if(format===undefined)continue;
+        for(const packet of await readMessage(item,key,format)){
+          if(packet.event.path!=='.tesseraignore')await receive(item,packet,format);
+        }
+      }
+      const next=Number(page.lastFetchedUid);
+      if(!Number.isSafeInteger(next)||next<=state.cursor)throw Error('invalidCursor');
+      state.cursor=Math.min(scanned,next);await save();
     }
     await applyDeferredRemovals(files,state,ignore,record,save);
     let appliedFromQueue:boolean;

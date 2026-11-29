@@ -22,7 +22,9 @@ pub async fn workspace_choose(app:tauri::AppHandle)->Result<Option<String>,Strin
 }
 fn root(app:&tauri::AppHandle)->Result<PathBuf,String>{
     let p=PathBuf::from(fs::read_to_string(config(app)?).map_err(failure)?);
-    if !p.is_dir(){return Err("workspaceUnavailable".into())}
+    if !fs::symlink_metadata(&p).map_err(failure)?.is_dir() || p.canonicalize().map_err(failure)?!=p{
+        return Err("workspaceUnavailable".into());
+    }
     Ok(p)
 }
 fn internal_name(name:&str)->bool{
@@ -66,6 +68,7 @@ fn walk(base:&Path,dir:&Path,out:&mut Vec<Value>)->Result<(),String>{
 const LIMIT:u64=64*1024*1024;
 fn read(p:&Path)->Result<Vec<u8>,String>{
     use std::io::Read;
+    if !fs::symlink_metadata(p).map_err(failure)?.is_file(){return Err("unsupportedPath".into());}
     let mut data=Vec::new();
     fs::File::open(p).map_err(failure)?.take(LIMIT+1).read_to_end(&mut data).map_err(failure)?;
     if data.len() as u64>LIMIT{return Err("sizeLimit".into())} Ok(data)

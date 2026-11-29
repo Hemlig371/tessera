@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict';
+import {execFileSync,spawn} from 'node:child_process';
+import {randomBytes} from 'node:crypto';
+import {mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises';
+import {createServer,connect} from 'node:net';
+import {homedir,tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+
+assert.equal(process.platform,'darwin');
+assert.equal(process.env.GITHUB_ACTIONS,'true');
+const binary=process.argv[2];
+assert.ok(binary);
+const dir=await mkdtemp(join(tmpdir(),'tessera-installed-'));
+const profile=join(homedir(),'Library','Application Support','app.tessera.personal');
+const config=join(profile,'workspace.path');
+const prior=await readFile(config).catch(error=>{if(error.code==='ENOENT')return null;throw error;});
+const cert=join(dir,'cert.pem'), store=join(dir,'server.p12'), jar=join(dir,'greenmail.jar');
+const address='installed@mail.ru', password='isolated-ci-password';
+const targets=[];
+const sockets=new Set();
+let server,app,proxy;
+const destinations=new Map([['smtp.mail.ru:465',3465],['imap.mail.ru:993',3993]]);
+async function waitFor(predicate,label){
+  for(let attempt=0;attempt<90;attempt++){
+    if(await predicate())return;
+    await delay(500);
+  }
+  throw Error(label);
+}
+async function stop(child){
+  if(child&&child.exitCode===null&&child.signalCode===null){
+    await new Promise(resolve=>{child.once('exit',resolve);child.kill('SIGKILL');});
+  }
+}
+try{
+  execFileSync('keytool',['-genkeypair','-alias','server','-dname','CN=localhost','-ext',
+    'SAN=dns:localhost,dns:smtp.mail.ru,dns:imap.mail.ru','-keyalg','RSA','-storetype','PKCS12',
+    '-keystore',store,'-storepass','changeit','-validity','2'],{stdio:'ignore'});
+  execFileSync('keytool',['-exportcert','-rfc','-keystore',store,'-alias','server','-storepass','changeit','-file',cert],{stdio:'ignore'});
+  const download=await fetch('https://repo.maven.apache.org/maven2/com/icegreen/greenmail-standalone/2.1.15/greenmail-standalone-2.1.15.jar');
+  assert.ok(download.ok);
+  await writeFile(jar,new Uint8Array(await download.arrayBuffer()));
+  server=spawn('java',['-Dgreenmail.setup.test.all','-Dgreenmail.hostname=127.0.0.1',
+    '-Dgreenmail.users.login=email','-Dgreenmail.users=installed:'+password+'@mail.ru',
+    '-Dgreenmail.tls.keystore.file='+store,'-Dgreenmail.tls.keystore.password=changeit','-jar',jar],{stdio:'ignore'});
+  await waitFor(()=>new Promise(resolve=>{
+    const socket=connect(3993,'127.0.0.1');
+    socket.once('connect',()=>{socket.destroy();resolve(true);});
+    socket.once('error',()=>resolve(false));
+  }),'Isolated IMAP unavailable');
+
+  // Only the packaged app's child processes use this proxy. It never connects off-loopback.
+  proxy=createServer(socket=>{
+    sockets.add(socket);
+    socket.on('close',()=>sockets.delete(socket));
+    socket.on('error',()=>socket.destroy());
+    let request=Buffer.alloc(0);
+    function readHeader(chunk){
+      request=Buffer.concat([request,chunk]);
+      if(request.length>8192){socket.destroy();return;}
+      const end=request.indexOf('\r\n\r\n');
+      if(end<0)return;
+      socket.off('data',readHeader);
+      const target=/^CONNECT ([^ ]+) HTTP\/1\.[01]\r\n/.exec(request.toString('ascii'))?.[1];
+      const port=destinations.get(target);
+      if(!port){socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');return;}
+      const upstream=connect(port,'127.0.0.1',()=>{
+        socket.write('HTTP/1.1 200 Connection established\r\n\r\n');
+        upstream.write(request.subarray(end+4));
+        socket.pipe(upstream).pipe(socket);
+      });
+      upstream.on('error',()=>socket.destroy());
+      socket.on('close',()=>upstream.destroy());
+    }
+    socket.on('data',readHeader);
+  });
+  await new Promise(resolve=>proxy.listen(0,'127.0.0.1',resolve));
+  const proxyUrl='http://127.0.0.1:'+proxy.address().port;
+  const env={...process.env,ALL_PROXY:proxyUrl,all_proxy:proxyUrl,NO_PROXY:'',no_proxy:'',CURL_CA_BUNDLE:cert};
+  for(const [name,value] of [
+    ['mail-credentials',JSON.stringify({address,password})],
+    ['group-key','tessera-workspace:1:'+randomBytes(32).toString('base64')],
+  ]){
+    const target='app.tessera.personal.workspace.v1.'+name;
+    execFileSync('security',['add-generic-password','-a','tessera','-s',target,'-w',value,'-T',binary],{stdio:'ignore'});
+    targets.push(target);
+  }
+  await mkdir(profile,{recursive:true});
+  const left=join(dir,'left'),right=join(dir,'right');
+  await mkdir(left);await mkdir(right);
+  const data=randomBytes(614400);
+  await writeFile(join(left,'fixture.bin'),data);
+  await writeFile(config,await realpath(left));
+  app=spawn(binary,['--sync'],{env,stdio:'ignore'});
+  const mail=()=>execFileSync('/usr/bin/curl',['--disable','--noproxy','*','--silent','--fail','--max-time','4',
+    '--cacert',cert,'--user',address+':'+password,'--request','UID SEARCH HEADER X-Tessera-Wire 2','imaps://localhost:3993/INBOX'],{encoding:'utf8'});
+  await waitFor(()=>/\* SEARCH \d/.test(mail()),'Packaged macOS app did not deliver mail');
+  await stop(app);
+  await writeFile(config,await realpath(right));
+  app=spawn(binary,['--sync'],{env,stdio:'ignore'});
+  await waitFor(async()=>{
+    const actual=await readFile(join(right,'fixture.bin')).catch(error=>{if(error.code==='ENOENT')return null;throw error;});
+    return actual?.equals(data);
+  },'Packaged macOS app did not restore the exact file');
+  console.log('Packaged macOS app passed a binary round trip through isolated SMTPS and IMAPS.');
+}finally{
+  await stop(app);
+  for(const socket of sockets)socket.destroy();
+  if(proxy)await new Promise(resolve=>proxy.close(resolve));
+  await stop(server);
+  for(const target of targets)execFileSync('security',['delete-generic-password','-a','tessera','-s',target],{stdio:'ignore'});
+  if(prior===null)await rm(config,{force:true});
+  else await writeFile(config,prior);
+  await rm(dir,{recursive:true,force:true});
+}

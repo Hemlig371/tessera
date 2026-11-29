@@ -65,6 +65,7 @@ jobs:
           kill -0 "$pid"
           kill "$pid"
           wait "$pid" || true
+          node tests/acceptance/macos-installed.mjs "$app/Contents/MacOS/tessera"
           hdiutil detach "$volume"
       - uses: actions/upload-artifact@v4
         with:

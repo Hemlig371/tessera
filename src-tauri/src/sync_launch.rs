@@ -24,6 +24,7 @@ pub async fn workspace_report_sync(app:tauri::AppHandle, message:String) -> Resu
         if displayed{
             app.exit(0);
         }else if let Some(window)=app.get_webview_window("main"){
+            window.center().map_err(|_|"notificationUnavailable")?;
             window.show().map_err(|_|"notificationUnavailable")?;
             let _=window.set_focus();
         }

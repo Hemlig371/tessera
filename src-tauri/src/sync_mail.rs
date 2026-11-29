@@ -35,6 +35,10 @@ fn curl(a:&Account,scheme:&str,urlpath:&str,extra:&[&str])->Result<String,String
         "--connect-timeout","12","--max-time","90","--max-filesize",&MAX_INBOUND_MAIL.to_string(),
         "--proto","=smtps,imaps"]);
     if scheme=="smtps"{process.args(["--write-out","%{response_code}"]);}
+    if let Some(bundle)=std::env::var_os("CURL_CA_BUNDLE").filter(|value|!value.is_empty()){
+        // Schannel ignores curl's CA environment variable unless the bundle is passed explicitly.
+        process.arg("--cacert").arg(bundle);
+    }
     #[cfg(test)]
     if a.host=="localhost" {
         if let Some(cert)=std::env::var_os("TESSERA_TEST_CA"){process.arg("--cacert").arg(cert);}

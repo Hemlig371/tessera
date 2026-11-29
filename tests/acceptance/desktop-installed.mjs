@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {execFileSync,spawn} from 'node:child_process';
-import {randomBytes,X509Certificate} from 'node:crypto';
+import {randomBytes} from 'node:crypto';
 import {mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises';
 import {createServer,connect} from 'node:net';
 import {homedir,tmpdir} from 'node:os';
@@ -17,8 +17,7 @@ const dir=await mkdtemp(join(tmpdir(),'tessera-installed-'));
 const profile=join(windows?process.env.APPDATA:join(homedir(),'Library','Application Support'),'app.tessera.personal');
 const curlPath=windows?join(process.env.SystemRoot,'System32','curl.exe'):'/usr/bin/curl';
 const vault=fileURLToPath(new URL('./windows-vault.ps1',import.meta.url));
-const ps=(...args)=>execFileSync('powershell.exe',['-NoProfile','-NonInteractive',...args],{stdio:'ignore'});
-let trustedCert;
+const ps=(...args)=>execFileSync('powershell.exe',['-NoProfile','-NonInteractive',...args],{stdio:'ignore',timeout:15000});
 const config=join(profile,'workspace.path');
 const prior=await readFile(config).catch(error=>{if(error.code==='ENOENT')return null;throw error;});
 const cert=join(dir,'cert.pem'), store=join(dir,'server.p12'), jar=join(dir,'greenmail.jar');
@@ -46,12 +45,6 @@ try{
     'SAN=dns:localhost,dns:smtp.mail.ru,dns:imap.mail.ru','-keyalg','RSA','-storetype','PKCS12',
     '-keystore',store,'-storepass','changeit','-validity','2'],{stdio:'ignore'});
   execFileSync('keytool',['-exportcert','-rfc','-keystore',store,'-alias','server','-storepass','changeit','-file',cert],{stdio:'ignore'});
-  if(windows){
-    const windowsCert=join(dir,'cert.cer');
-    await writeFile(windowsCert,new X509Certificate(await readFile(cert)).raw);
-    ps('-ExecutionPolicy','Bypass','-File',vault,'trust',windowsCert);
-    trustedCert=windowsCert;
-  }
   const download=await fetch('https://repo.maven.apache.org/maven2/com/icegreen/greenmail-standalone/2.1.15/greenmail-standalone-2.1.15.jar');
   assert.ok(download.ok);
   await writeFile(jar,new Uint8Array(await download.arrayBuffer()));
@@ -140,7 +133,6 @@ try{
     if(windows)ps('-ExecutionPolicy','Bypass','-File',vault,'remove',target);
     else execFileSync('security',['delete-generic-password','-a','tessera','-s',target],{stdio:'ignore'});
   }
-  if(trustedCert)ps('-ExecutionPolicy','Bypass','-File',vault,'untrust',trustedCert);
   if(prior===null)await rm(config,{force:true});
   else await writeFile(config,prior);
   await rm(dir,{recursive:true,force:true});

@@ -11,14 +11,23 @@ fn main() {
             if sync_launch::requested(arguments){
                 let _=app.emit_to("main","workspace-sync-requested",());
             }else if let Some(window)=app.get_webview_window("main"){
+                if sync_launch::workspace_quiet_launch(){let _=window.center();}
                 let _=window.show();
                 let _=window.set_focus();
             }
         }))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app|{
-            if !sync_launch::workspace_quiet_launch(){
-                if let Some(window)=app.get_webview_window("main"){window.show()?;}
+            if let Some(window)=app.get_webview_window("main"){
+                if !sync_launch::workspace_quiet_launch(){
+                    window.show()?;
+                }
+                #[cfg(target_os="macos")]
+                if sync_launch::workspace_quiet_launch(){
+                    // An ordered-out WKWebView can suspend startup despite its throttle policy.
+                    window.set_position(tauri::PhysicalPosition::new(-32_000,-32_000))?;
+                    window.show()?;
+                }
             }
             Ok(())
         })

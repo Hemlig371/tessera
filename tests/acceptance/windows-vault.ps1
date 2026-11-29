@@ -1,15 +1,5 @@
 param([string]$Action, [string]$Target)
 $ErrorActionPreference = 'Stop'
-if ($Action -in @('trust', 'untrust')) {
-    $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($Target)
-    $store = [System.Security.Cryptography.X509Certificates.X509Store]::new('Root', 'CurrentUser')
-    $store.Open('ReadWrite')
-    try {
-        if ($Action -eq 'trust') { $store.Add($certificate) }
-        else { $store.Remove($certificate) }
-    } finally { $store.Dispose(); $certificate.Dispose() }
-    exit
-}
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;

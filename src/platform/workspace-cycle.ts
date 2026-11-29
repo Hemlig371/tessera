@@ -11,7 +11,8 @@ const decoder=new TextDecoder();
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const maxSize=64*1024*1024;
 type Journal=State & {cursor:number;validity:string|null;policy?:string;incomplete?:Record<string,number[]>;
-  waiting?:Record<string,{format:MailFormat;path:string;size:number}>};
+  waiting?:Record<string,{format:MailFormat;path:string;size:number}>;
+  obsolete?:Record<string,{path:string;device?:string}>};
 async function openStore(){
   return new Promise<IDBDatabase>((ok,fail)=>{
     const request=indexedDB.open('workspace-files-v1',1);
@@ -32,6 +33,8 @@ function validate(p:Packet,format:MailFormat){
   const size=partSizes[format];
   if(!e||!uuid.test(e.id)||!uuid.test(e.device)||!safePath(e.path)||!['file','dir','remove','rmdir'].includes(e.op)||
     (e.base!==null&&!uuid.test(e.base))||!Number.isSafeInteger(e.time)||!Number.isSafeInteger(e.size)||e.size<0||e.size>maxSize||
+    (e.supersedes!==undefined&&(e.op!=='file'||!Array.isArray(e.supersedes)||e.supersedes.some(id=>
+      typeof id!=='string'||!uuid.test(id)||id===e.id||id===e.base)))||
     (e.op==='file'?!/^[0-9a-f]{64}$/.test(e.hash):e.size!==0)||
     ((format===2||p.count!==1)&&p.count!==Math.max(1,Math.ceil(e.size/size)))||
     !Number.isInteger(p.part)||p.part<0||p.part>=p.count||typeof p.body!=='string')throw Error('invalidPacket');
@@ -79,6 +82,7 @@ export async function synchronize(folder:string,address:string,password:string,i
     const state:Journal=await storeValue<Journal|undefined>(db,prefix,'get')??{device:crypto.randomUUID(),known:{},seen:{},cursor:0,validity:null};
     const incomplete=state.incomplete??={};
     const waiting=state.waiting??={};
+    const obsolete=state.obsolete??={};
     const save=()=>storeValue<void>(db,prefix,'put',state);
     await save();
     let sent=0;
@@ -94,9 +98,18 @@ export async function synchronize(folder:string,address:string,password:string,i
     const policy=JSON.stringify([rules,limit]);
     if(state.policy!==policy){state.cursor=0;state.policy=policy;await save();}
     let excluded=skipped;
+    function retireParts(id:string,stagedKeys:string[]){
+      for(const format of mailFormats){
+        const transfer=transferKey(id,format);
+        for(const part of incomplete[transfer]??[])stagedKeys.push(prefix+':'+transfer+':'+part);
+        delete incomplete[transfer];
+      }
+    }
     async function receive(item:Item,packet:Packet,format:MailFormat){
       const event=packet.event;
       if(state.seen[event.id])return;
+      const retired=obsolete[event.id];
+      if(event.op==='file'&&retired?.path===event.path&&(!retired.device||retired.device===event.device))return;
       if(ignore(event.path)||event.size>limit){excluded++;return;}
       const size=partSizes[format];
       let bytes=packetBytes(packet,size);
@@ -134,10 +147,18 @@ export async function synchronize(folder:string,address:string,password:string,i
       const wasWaiting=!!waiting[event.id];
       delete waiting[event.id];
       const stagedKeys:string[]=[];
-      for(const format of mailFormats){
-        const transfer=transferKey(event.id,format);
-        for(const part of incomplete[transfer]??[])stagedKeys.push(prefix+':'+transfer+':'+part);
-        delete incomplete[transfer];
+      retireParts(event.id,stagedKeys);
+      if(event.op==='file'&&(outcome==='updated'||outcome==='conflict'||state.known[event.path]?.id===event.id)){
+        for(const id of event.supersedes??[]){
+          if(state.seen[id]||waiting[id])continue;
+          obsolete[id]={path:event.path,device:event.device};
+          retireParts(id,stagedKeys);
+        }
+        const base=event.base;
+        if(base&&!state.seen[base]&&!waiting[base]&&mailFormats.some(format=>incomplete[transferKey(base,format)])){
+          obsolete[base]={path:event.path};
+          retireParts(base,stagedKeys);
+        }
       }
       await save();
       await applyDeferredRemovals(files,state,ignore,record,save);

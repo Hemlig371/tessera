@@ -64,6 +64,33 @@ it('allocates a new revision when the old journal lacks the original metadata',a
   expect(sent[1]).toEqual(sent[0]);
 });
 
+it('cancels an interrupted edit even when the file was reverted byte for byte',async()=>{
+  const original=new TextEncoder().encode('original');
+  const edited=new TextEncoder().encode('edited during interrupted sync');
+  const path='note.md';
+  let contents=original;
+  const files:Files={
+    list:async()=>[{path,size:contents.length,time:30,dir:false}],
+    kind:async()=>null,read:async()=>contents,write:async()=>{},remove:async()=>{},mkdir:async()=>{},rmdir:async()=>{}
+  };
+  const state:State={device:crypto.randomUUID(),known:{},seen:{}};
+  const sent:Operation[]=[];
+  const save=async()=>{};
+  const send=async(batch:readonly Transfer[])=>{sent.push(...batch.map(({event})=>event));};
+  await collect(files,state,100,false,send,save);
+  contents=edited;
+  await expect(collect(files,state,100,false,async()=>{throw Error('SMTP interrupted');},save)).rejects.toThrow();
+  const abandoned=state.outgoing?.[path]?.id;
+  expect(abandoned).toBeTruthy();
+  contents=original;
+  await collect(files,state,100,false,send,save);
+  await collect(files,state,100,true,send,save);
+  expect(sent).toHaveLength(3);
+  expect(sent[1]).toMatchObject({base:sent[0]?.id,hash:await digest(original),supersedes:[abandoned]});
+  expect(sent[1]?.id).not.toBe(sent[0]?.id);
+  expect(sent[2]).toEqual(sent[1]);
+});
+
 it('excludes an oversized local file from incoming as well as outgoing changes',async()=>{
   const files:Files={list:async()=>[{path:'notes.csv',size:101,time:1,dir:false}],
     kind:async()=>null,read:async()=>{throw Error('unexpected read');},write:async()=>{},remove:async()=>{},mkdir:async()=>{},rmdir:async()=>{}};

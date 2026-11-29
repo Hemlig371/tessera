@@ -1,8 +1,8 @@
 import {resolveFileChange,type FileRevision} from './file-revisions';
 
 export type Entry = {path:string;dir:boolean;size:number;time:number};
-export type Operation = {op:'file'|'remove'|'dir'|'rmdir';id:string;device:string;path:string;base:string|null;hash:string;time:number;size:number};
-type Known = FileRevision & {dir:boolean;deleted:boolean;origin?:Pick<Operation,'base'|'device'>};
+export type Operation = {op:'file'|'remove'|'dir'|'rmdir';id:string;device:string;path:string;base:string|null;hash:string;time:number;size:number;supersedes?:string[]};
+type Known = FileRevision & {dir:boolean;deleted:boolean;origin?:Pick<Operation,'base'|'device'|'supersedes'>};
 export type State = {
   device:string; known:Record<string,Known>; seen:Record<string,boolean>;
   outgoing?:Record<string,Operation>; deferredRemovals?:Record<string,Operation>;
@@ -39,7 +39,7 @@ export function exclusions(text:string) {
 }
 function known(e:Operation):Known {
   return {id:e.id,hash:e.hash,modifiedMs:e.time,deleted:['remove','rmdir'].includes(e.op),dir:e.op==='dir'||e.op==='rmdir',
-    origin:{base:e.base,device:e.device}};
+    origin:{base:e.base,device:e.device,supersedes:e.supersedes}};
 }
 export function conflictPath(path:string,id:string) {
   const dot=path.lastIndexOf('.'),pos=dot>path.lastIndexOf('/')+1?dot:path.length;
@@ -98,13 +98,21 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
     const same=previous && !previous.deleted && previous.hash===hash && previous.dir===(op==='dir') && op!=='remove' && op!=='rmdir';
     const base=previous?.id??null;
     const pending=outgoing[path];
-    const origin=same?previous.origin:undefined;
+    const abandoned=op==='file'&&pending?.op==='file'&&pending.id!==base&&pending.device===state.device&&pending.hash!==hash
+      ? pending : undefined;
+    const origin=same&&!abandoned?previous.origin:undefined;
     const replay=origin && pending && pending.id===base && pending.base===origin.base && pending.device===origin.device;
     const retry=pending && pending.op===op && pending.hash===hash && (replay || (pending.id!==base && pending.base===base));
-    if(same && !full && !retry)return;
+    if(same && !full && !retry && !abandoned)return;
     // Multipart assembly requires the same metadata in every message with this ID.
-    const event:Operation=retry?pending:{op,path,hash,time:same?previous.modifiedMs:time,size:bytes.length,
+    const event:Operation=retry?pending:{op,path,hash,time:same&&!abandoned?previous.modifiedMs:time,size:bytes.length,
       id:origin&&base?base:crypto.randomUUID(),base:origin?origin.base:base,device:origin?origin.device:state.device};
+    if(!retry&&op==='file'){
+      if(origin?.supersedes)event.supersedes=origin.supersedes;
+      else if(abandoned){
+        event.supersedes=[...(abandoned.supersedes??[]),abandoned.id].filter(id=>id!==base);
+      }
+    }
     const size=bytes.length+encoder.encode(JSON.stringify(event)).length;
     if(batchBytes+size>batchBudget)await flush();
     outgoing[path]=event;

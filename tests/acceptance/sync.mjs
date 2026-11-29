@@ -24,6 +24,8 @@ const tls=process.env.TESSERA_TEST_CA?tlsMail(temp,process.env.TESSERA_TEST_CA):
 const messages=[];
 let cutoff=Infinity;
 let sendFailure;
+let failAfter=Infinity;
+let interrupted;
 async function device(name,oneShot){
   const dir=join(temp,name);await mkdir(dir);
   const ctx=await browser.newContext();const page=await ctx.newPage();const secrets=new Map();
@@ -39,7 +41,14 @@ async function device(name,oneShot){
     if(cmd==='workspace_choose')return dir;
     if(cmd==='sync_secret_load')return secrets.get(arg.name)||null;
     if(cmd==='sync_secret_store'){secrets.set(arg.name,arg.value);return;}
-    if(cmd==='sync_mail_send'){if(sendFailure)throw Error(sendFailure);if(tls)await tls.send(arg.args);messages.push({uid:messages.length+1,source:arg.args.source,payload:arg.args.payload});return;}
+    if(cmd==='sync_mail_send'){
+      const message={uid:messages.length+1,source:arg.args.source,payload:arg.args.payload};
+      if(sendFailure)throw Error(sendFailure);
+      if(failAfter--===0){interrupted=message;throw Error('simulated SMTP interruption');}
+      if(tls)await tls.send(arg.args);
+      messages.push(message);
+      return;
+    }
     if(cmd==='sync_mail_fetch'){
       if(tls)return tls.fetch(arg.args.afterUid,cutoff);
       const batch=messages.filter(m=>m.uid>arg.args.afterUid&&m.uid<=cutoff).slice(0,arg.args.limit);
@@ -177,6 +186,32 @@ try{
     sendFailure=undefined;
     await sync(left);await sync(right);
     assert.equal(await readFile(join(right.dir,'quota.txt'),'utf8'),'must retry');
+
+    for(const smtpFailed of [true,false]){
+      const name=smtpFailed?'interrupted.dat':'part-missing.dat';
+      await writeFile(join(left.dir,name),data);
+      let late;
+      if(smtpFailed){
+        failAfter=1;
+        assert.match(await syncStatus(left),/Обмен не завершён/);
+        late=interrupted;
+        failAfter=Infinity;
+      }else{
+        await sync(left);
+        late=messages.at(-1);
+        messages[messages.length-1]={...late,source:'unrelated source'};
+      }
+      assert.ok(late);
+      assert.match(await sync(right),/Не все части получены: 1/);
+      await writeFile(join(left.dir,name),'replacement after interruption');
+      await sync(left);
+      assert.doesNotMatch(await sync(right),/Не все части получены/);
+      assert.equal(await readFile(join(right.dir,name),'utf8'),'replacement after interruption');
+      await right.page.reload();
+      messages.push({...late,uid:messages.length+1});
+      assert.match(await sync(right),/Обновлено: 0 · Удалено: 0 · Конфликтов: 0$/);
+      assert.equal(await readFile(join(right.dir,name),'utf8'),'replacement after interruption');
+    }
     const reordered=join(left.dir,'reordered.txt');
     const first=messages.length;
     await writeFile(reordered,'obsolete bytes');

@@ -1,0 +1,9 @@
+:root {color-scheme:light dark;font:16px system-ui,sans-serif;background:Canvas;color:CanvasText}
+* {box-sizing:border-box}
+body {margin:0}
+main {max-width:48rem;margin:auto;padding:calc(24px + env(safe-area-inset-top)) 20px 24px}
+header {font-size:1.5rem;font-weight:700}
+section {margin-top:2rem;padding:1.5rem;border:1px solid color-mix(in srgb,CanvasText 18%,transparent);border-radius:18px}
+h1 {font-size:1.15rem;margin:0 0 1rem}
+p {overflow-wrap:anywhere}
+button {border:0;background:#307443;color:white;padding:12px 18px;border-radius:12px;font:inherit;cursor:pointer}

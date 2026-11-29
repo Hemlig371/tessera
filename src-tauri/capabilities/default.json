@@ -6,6 +6,6 @@
   ],
   "permissions": [
     "core:default",
-    "dialog:allow-save"
+    "dialog:allow-open"
   ]
 }

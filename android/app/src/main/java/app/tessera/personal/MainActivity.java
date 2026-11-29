@@ -7,6 +7,7 @@ import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
     @Override public void onCreate(Bundle savedInstanceState) {
+        registerPlugin(WorkspaceFolderPlugin.class);
         registerPlugin(SyncSecretsPlugin.class);
         registerPlugin(SyncMailPlugin.class);
         registerPlugin(SyncQrPlugin.class);

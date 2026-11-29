@@ -19,10 +19,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: {node-version: 24, cache: npm}
+      - uses: Swatinem/rust-cache@v2
+        with: {workspaces: "src-tauri -> target"}
       - run: npm ci
       - run: npm run build:desktop -- --bundles ${{ matrix.bundle }}
+      - run: npx playwright install chromium
+      - run: node tests/acceptance/sync.mjs
       - run: npm test
       - run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+      - run: node tests/acceptance/mail-server.mjs
       - name: Install and launch Windows installer
         if: runner.os == 'Windows'
         shell: pwsh

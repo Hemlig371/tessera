@@ -88,6 +88,12 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
         val parent=descend(names.dropLast(1),op=="write")
         val old=children(parent).singleOrNull { it.name==name }
         if(op=="read")return Base64.encodeToString(bytes(requireNotNull(old).uri),Base64.NO_WRAP)
+        if(op=="rmdir"){
+            val entry=requireNotNull(old)
+            check(entry.dir && children(entry.uri).isEmpty())
+            check(D.deleteDocument(resolver,entry.uri))
+            return null
+        }
         check(old?.let {hash(it.uri)}==expected)
         if(op=="remove"){check(D.deleteDocument(resolver,requireNotNull(old).uri));return null}
         require(op=="write")

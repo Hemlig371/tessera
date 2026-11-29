@@ -4,7 +4,7 @@ import {mailAccount} from '../core/mail-account';
 import {openPacket, sealPacket} from '../core/mail-packet';
 
 type Account = ReturnType<typeof mailAccount>;
-type Item = {uid:number;payload:string};
+type Item = {uid:number;source:string;payload:string};
 type Page = {uidValidity:string;lastFetchedUid:string;messages:Item[]};
 const android = registerPlugin<{
   send(args:object):Promise<void>; fetch(args:object):Promise<Page>
@@ -15,9 +15,9 @@ function base64(bytes:Uint8Array) {
   for (let i=0;i<bytes.length;i+=8192) raw += String.fromCharCode(...bytes.subarray(i,i+8192));
   return btoa(raw);
 }
-export async function sendWorkspacePacket(account:Account,key:CryptoKey,data:Uint8Array<ArrayBuffer>) {
+export async function sendWorkspacePacket(account:Account,key:CryptoKey,workspaceId:string,data:Uint8Array<ArrayBuffer>) {
   const wire = await sealPacket(key,data);
-  const args = {...account,kind:'packet',source:crypto.randomUUID(),id:crypto.randomUUID(),offset:-1,payload:base64(wire)};
+  const args = {...account,kind:'packet',source:workspaceId,id:crypto.randomUUID(),offset:-1,payload:base64(wire)};
   if (Capacitor.getPlatform()==='android') await android.send(args);
   else await invoke('sync_mail_send',{args});
 }

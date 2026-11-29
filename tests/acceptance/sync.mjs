@@ -1,0 +1,107 @@
+// Drive the compiled application with two isolated browser profiles and real
+// temporary directories. Only OS dialogs, keychains and mail delivery are adapters.
+import {chromium} from 'playwright';
+import {mkdtemp,mkdir,writeFile,readFile,readdir,stat,rm,unlink,rmdir} from 'node:fs/promises';
+import {createHash,randomBytes} from 'node:crypto';
+import {join,dirname} from 'node:path';
+import {tmpdir} from 'node:os';
+import {createServer} from 'node:http';
+import assert from 'node:assert/strict';
+
+const temp=await mkdtemp(join(tmpdir(),'tessera-sync-'));
+const server=createServer(async(req,res)=>{
+  try{
+    const url=new URL(req.url,'http://localhost');
+    const data=await readFile(join('dist',url.pathname==='/'?'index.html':url.pathname));
+    res.setHeader('Content-Type',url.pathname.endsWith('.js')?'application/javascript':url.pathname.endsWith('.css')?'text/css':'text/html');
+    res.end(data);
+  }catch{res.statusCode=404;res.end();}
+});
+await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||undefined,args:['--no-sandbox']});
+const messages=[];
+let cutoff=Infinity;
+async function device(name){
+  const dir=join(temp,name);await mkdir(dir);
+  const ctx=await browser.newContext();const page=await ctx.newPage();const secrets=new Map();
+  await page.exposeFunction('nativeInvoke',async(cmd,arg)=>{
+    if(cmd==='workspace_choose')return dir;
+    if(cmd==='sync_secret_load')return secrets.get(arg.name)||null;
+    if(cmd==='sync_secret_store'){secrets.set(arg.name,arg.value);return;}
+    if(cmd==='sync_mail_send'){messages.push({uid:messages.length+1,source:arg.args.source,payload:arg.args.payload});return;}
+    if(cmd==='sync_mail_fetch'){
+      const batch=messages.filter(m=>m.uid>arg.args.afterUid&&m.uid<=cutoff).slice(0,arg.args.limit);
+      return {uidValidity:'1',lastFetchedUid:String(batch.at(-1)?.uid??arg.args.afterUid),messages:batch};
+    }
+    assert.equal(cmd,'workspace_io');
+    const path=join(dir,arg.path);
+    switch(arg.op){
+    case 'current': return dir;
+    case 'list': {
+      const rows=[];
+      for(const p of await readdir(dir,{recursive:true})){
+        const info=await stat(join(dir,p));
+        rows.push({path:p.replaceAll('\\','/'),dir:info.isDirectory(),size:info.size,time:Math.round(info.mtimeMs)});
+      }
+      return rows;
+    }
+    case 'read': return (await readFile(path)).toString('base64');
+    case 'rmdir': await rmdir(path);return;
+    case 'mkdir': await mkdir(path,{recursive:true}); return;
+    case 'write':
+    case 'remove':{
+      const old=await readFile(path).catch(()=>null);
+      assert.equal(old?createHash('sha256').update(old).digest('hex'):null,arg.expected);
+      if(arg.op==='remove')await unlink(path);
+      else{await mkdir(dirname(path),{recursive:true});await writeFile(path,Buffer.from(arg.data,'base64'));}
+      return;
+    }}
+    throw Error('Unknown operation');
+  });
+  await page.addInitScript(()=>window.__TAURI_INTERNALS__={invoke:(cmd,args)=>window.nativeInvoke(cmd,args)});
+  await page.goto('http://127.0.0.1:'+server.address().port);
+  await page.getByLabel('Почтовый адрес').fill('test@mail.ru');
+  await page.getByLabel('Пароль приложения').fill('local-test-only');
+  return {dir,page};
+}
+async function sync(d){
+  await d.page.getByRole('button',{name:'Синхронизировать',exact:true}).click();
+  await d.page.waitForFunction(()=>!document.querySelector('fieldset').disabled);
+  assert.match(await d.page.getByRole('status').innerText(),/Отправлено:/);
+}
+try{
+  const left=await device('pc'),right=await device('phone');
+  await left.page.getByRole('button',{name:'Создать ключ'}).click();
+  const key=await left.page.getByLabel('Ключ пространства').inputValue();
+  await right.page.getByLabel('Ключ пространства').fill(key);
+  const data=randomBytes(630000);
+  await writeFile(join(left.dir,'binary.dat'),data);
+  await writeFile(join(left.dir,'note.md'),'private acceptance note');
+  await writeFile(join(left.dir,'budget.csv'),'name,amount\na,7');
+  await mkdir(join(left.dir,'empty'));
+  await writeFile(join(left.dir,'.tesseraignore'),'*.tmp');
+  await writeFile(join(left.dir,'skip.tmp'),'ignored');
+  await sync(left);
+  const wire=JSON.stringify(messages);
+  for(const secret of ['private acceptance note','note.md','budget.csv',key])assert.ok(!wire.includes(secret));
+  cutoff=2;await sync(right);
+  assert.ok(!(await readdir(right.dir)).includes('binary.dat'));
+  cutoff=Infinity;await sync(right);
+  assert.deepEqual(await readFile(join(right.dir,'binary.dat')),data);
+  assert.equal(await readFile(join(right.dir,'budget.csv'),'utf8'),'name,amount\na,7');
+  assert.ok((await stat(join(right.dir,'empty'))).isDirectory());
+  assert.ok(!(await readdir(right.dir)).includes('skip.tmp'));
+  await writeFile(join(right.dir,'note.md'),'from phone');
+  await sync(right);await sync(left);
+  assert.equal(await readFile(join(left.dir,'note.md'),'utf8'),'from phone');
+  await writeFile(join(left.dir,'note.md'),'pc offline');await writeFile(join(right.dir,'note.md'),'phone offline');
+  await sync(left);await sync(right);await sync(left);
+  for(const d of [left,right]){
+    const notes=(await readdir(d.dir)).filter(p=>p.endsWith('.md'));
+    assert.deepEqual((await Promise.all(notes.map(p=>readFile(join(d.dir,p),'utf8')))).sort(),['pc offline','phone offline']);
+  }
+  await rmdir(join(right.dir,'empty'));await unlink(join(right.dir,'budget.csv'));await sync(right);await sync(left);
+  assert.ok(!(await readdir(left.dir)).includes('budget.csv'));
+  assert.ok(!(await readdir(left.dir)).includes('empty'));
+  console.log('Two independent UI profiles passed snapshot, partial delivery, external edits, conflict, ignore and deletion.');
+}finally{await browser.close();server.close();await rm(temp,{recursive:true,force:true});}

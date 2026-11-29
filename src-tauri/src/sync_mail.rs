@@ -31,6 +31,10 @@ fn curl(a:&Account,scheme:&str,urlpath:&str,extra:&[&str])->Result<String,String
     process.args(["--config","-","--silent","--fail","--tlsv1.2",
         "--connect-timeout","12","--max-time","30","--max-filesize","4194304",
         "--proto","=smtps,imaps"]);
+    #[cfg(test)]
+    if a.host=="localhost" {
+        if let Some(cert)=std::env::var_os("TESSERA_TEST_CA"){process.arg("--cacert").arg(cert);}
+    }
     process.args(extra);
     process.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child=process.spawn().map_err(|_|"mailTransportFailed")?;
@@ -69,12 +73,15 @@ fn mime(args:&Value)->Result<String,String>{
 }
 #[tauri::command]
 pub async fn sync_mail_send(app:tauri::AppHandle,args:Value)->Result<(),String>{
-    tauri::async_runtime::spawn_blocking(move||{
-        let a=account(&args,"smtp")?;
+    let dir=app.path().app_data_dir().map_err(|_|"mailTransportFailed")?.join("operational/outbox");
+    tauri::async_runtime::spawn_blocking(move||send(&args,dir)).await.map_err(|_|"mailTransportFailed")?
+}
+fn send(args:&Value,dir:PathBuf)->Result<(),String>{
+        let a=account(args,"smtp")?;
         let addr=field(&args,"address",254)?;
         if !address(addr){return Err("mailTransportFailed".into());}
         let message=mime(&args)?;
-        let dir=app.path().app_data_dir().map_err(|_|"mailTransportFailed")?.join("operational/outbox");
+
         std::fs::create_dir_all(&dir).map_err(|_|"mailTransportFailed")?;
         let name=format!("mail-{}-{}.eml",std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -92,7 +99,6 @@ pub async fn sync_mail_send(app:tauri::AppHandle,args:Value)->Result<(),String>{
         })();
         let _=std::fs::remove_file(&file);
         outcome
-    }).await.map_err(|_|"mailTransportFailed")?
 }
 fn number(text:&str,key:&str)->Option<u64>{
     let tokens=text.split(|c:char|!c.is_ascii_alphanumeric()).collect::<Vec<_>>();
@@ -129,8 +135,10 @@ fn message(uid:u64,text:&str)->Option<Value>{
 }
 #[tauri::command]
 pub async fn sync_mail_fetch(args:Value)->Result<Value,String>{
-    tauri::async_runtime::spawn_blocking(move||{
-        let a=account(&args,"imap")?;
+    tauri::async_runtime::spawn_blocking(move||fetch(&args)).await.map_err(|_|"mailTransportFailed")?
+}
+fn fetch(args:&Value)->Result<Value,String>{
+        let a=account(args,"imap")?;
         let after=args.get("afterUid").and_then(Value::as_u64).filter(|x|*x<=i32::MAX as u64)
             .ok_or("mailTransportFailed")?;
         let limit=args.get("limit").and_then(Value::as_u64).filter(|x|*x>=1&&*x<=256)
@@ -154,11 +162,26 @@ pub async fn sync_mail_fetch(args:Value)->Result<Value,String>{
             if found.len()<=limit{last=last.max(end);}
         }
         Ok(json!({"uidValidity":validity.to_string(),"lastFetchedUid":last.to_string(),"messages":received}))
-    }).await.map_err(|_|"mailTransportFailed")?
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    #[ignore = "launch the isolated TLS mail server first"]
+    fn native_mail_roundtrip(){
+        let dir=tempfile::tempdir().unwrap();
+        let args=json!({"smtpHost":"localhost","smtpPort":3465,"imapHost":"localhost","imapPort":3993,
+          "user":"sync","password":"ci-password","address":"sync@localhost","kind":"packet",
+          "source":"12345678-1234-4123-8123-123456789abc","id":"87654321-4321-4433-8433-123456789abc",
+          "offset":-1,"payload":"Y2lwaGVydGV4dA==","afterUid":0,"limit":16});
+        send(&args,dir.path().to_owned()).expect("SMTP self-delivery");
+        for _ in 0..12 {
+            let result=fetch(&args).expect("IMAP fetch");
+            if result["messages"].as_array().unwrap().iter().any(|m|m["payload"]==args["payload"]){return;}
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        panic!("Sent message missing in INBOX");
+    }
     #[test]fn bounded_uid_and_plaintext_rejection(){
         assert_eq!(number("* STATUS INBOX (UIDVALIDITY 7 UIDNEXT 90)","UIDVALIDITY"),Some(7));
         assert_eq!(search_ids("* SEARCH 20 21 20 25\r\n",19,22),vec![20,21]);

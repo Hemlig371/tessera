@@ -74,6 +74,7 @@ pub async fn workspace_io(app:tauri::AppHandle,op:String,path:String,data:Option
         match op.as_str(){
             "read"=>Ok(json!(STANDARD.encode(read(&p)?))),
             "mkdir"=>{fs::create_dir_all(p).map_err(failure)?;Ok(Value::Null)},
+            "rmdir"=>{fs::remove_dir(p).map_err(failure)?;Ok(Value::Null)},
             "remove"=>{check(&p,expected.as_deref())?;fs::remove_file(p).map_err(failure)?;Ok(Value::Null)},
             "write"=>{
                 let raw=STANDARD.decode(data.ok_or("invalidData")?).map_err(failure)?;
@@ -90,3 +91,35 @@ pub async fn workspace_io(app:tauri::AppHandle,op:String,path:String,data:Option
         }
     }).await.map_err(failure)?
 }
+
+#[tauri::command]
+pub async fn workspace_app_choose(app:tauri::AppHandle)->Result<Option<String>,String>{
+    let picker=app.dialog().file();
+    #[cfg(windows)]
+    let selected=picker.add_filter("Application",&["exe"]).blocking_pick_file();
+    #[cfg(not(windows))]
+    let selected=picker.add_filter("Application",&["app"]).blocking_pick_file();
+    let Some(selected)=selected else{return Ok(None)};
+    let p=selected.into_path().map_err(failure)?.canonicalize().map_err(failure)?;
+    if !is_app(&p) || p.starts_with(root(&app)?){return Err("invalidApplication".into())}
+    let value=p.to_str().ok_or("unsupportedPath")?.to_owned();
+    fs::write(config(&app)?.with_file_name("launch.path"),value.as_bytes()).map_err(failure)?;
+    Ok(Some(value))
+}
+fn is_app(p:&Path)->bool{
+    let ext=p.extension().and_then(|s|s.to_str()).unwrap_or("");
+    if cfg!(windows){p.is_file() && ext.eq_ignore_ascii_case("exe")}else{p.is_dir() && ext=="app"}
+}
+#[tauri::command]
+pub fn workspace_launch(app:tauri::AppHandle)->Result<(),String>{
+    let path=fs::read_to_string(config(&app)?.with_file_name("launch.path")).map_err(failure)?;
+    let p=fs::canonicalize(path).map_err(failure)?;
+    if !is_app(&p)||p.starts_with(root(&app)?){return Err("invalidApplication".into())}
+    #[cfg(target_os="macos")]
+    std::process::Command::new("/usr/bin/open").arg("-a").arg(p).spawn().map_err(failure)?;
+    #[cfg(windows)]
+    std::process::Command::new(p).spawn().map_err(failure)?;
+    Ok(())
+}
+#[tauri::command]
+pub fn workspace_finish(app:tauri::AppHandle){app.exit(0);}

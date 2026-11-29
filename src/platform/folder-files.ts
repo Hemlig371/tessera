@@ -12,4 +12,4 @@ async function io<T>(op:string,path='',data:string|null=null,expected:string|nul
 export const currentFolder=async()=>mobile?(await native.current()).path:await io<string>('current');
 export const chooseFolder=async()=>mobile?(await native.choose()).path:await invoke<string|null>('workspace_choose');
 export const files:Files={list:()=>io<Entry[]>('list'),read:async path=>un64(await io<string>('read',path)),
-  write:(path,data,expected)=>io('write',path,b64(data),expected),mkdir:path=>io('mkdir',path),remove:(path,expected)=>io('remove',path,null,expected)};
+  write:(path,data,expected)=>io('write',path,b64(data),expected),mkdir:path=>io('mkdir',path),rmdir:path=>io('rmdir',path),remove:(path,expected)=>io('remove',path,null,expected)};

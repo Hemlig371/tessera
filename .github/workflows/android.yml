@@ -40,8 +40,7 @@ jobs:
             adb shell am start -W app.tessera.personal/.MainActivity
             sleep 8
             adb shell pidof app.tessera.personal
-            adb shell uiautomator dump /sdcard/window.xml
-            adb shell cat /sdcard/window.xml | grep 'Рабочая папка'
+            node tests/acceptance/android.mjs
       - uses: actions/upload-artifact@v4
         with:
           name: tessera-android-debug

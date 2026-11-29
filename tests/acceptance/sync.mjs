@@ -40,6 +40,10 @@ async function device(name){
     const path=join(dir,arg.path);
     switch(arg.op){
     case 'current': return dir;
+    case 'kind': {
+      try{return (await stat(path)).isDirectory()?'dir':'file';}
+      catch(error){if(error.code==='ENOENT')return null;throw error;}
+    }
     case 'list': {
       const rows=[];
       for(const p of await readdir(dir,{recursive:true})){
@@ -67,9 +71,9 @@ async function device(name){
   await page.getByLabel('Пароль приложения').fill('local-test-only');
   return {dir,page};
 }
-async function sync(d){
+async function sync(d,timeout){
   await d.page.getByRole('button',{name:'Синхронизировать',exact:true}).click();
-  await d.page.waitForFunction(()=>!document.querySelector('fieldset').disabled);
+  await d.page.waitForFunction(()=>!document.querySelector('fieldset').disabled,null,{timeout});
   const status=await d.page.getByRole('status').innerText();
   assert.match(status,/Почта приняла:/);
   return status;
@@ -79,8 +83,7 @@ try{
   await left.page.getByRole('button',{name:'Создать ключ'}).click();
   const key=await left.page.getByLabel('Ключ пространства').inputValue();
   await right.page.getByLabel('Ключ пространства').fill(key);
-  const data=randomBytes(630000);
-  await writeFile(join(left.dir,'binary.dat'),data);
+  const data=randomBytes(2600000);
   await writeFile(join(left.dir,'note.md'),'private acceptance note');
   await writeFile(join(left.dir,'budget.csv'),'name,amount\na,7');
   await mkdir(join(left.dir,'empty'));
@@ -88,11 +91,25 @@ try{
   await writeFile(join(left.dir,'skip.tmp'),'ignored');
   await writeFile(join(left.dir,'.tessera-recovery-fixture'),'local recovery only');
   await sync(left);
+  assert.equal(messages.length,1);
   const wire=JSON.stringify(messages);
   for(const secret of ['private acceptance note','note.md','budget.csv',key])assert.ok(!wire.includes(secret));
-  cutoff=2;await sync(right);
+  await writeFile(join(left.dir,'binary.dat'),data);
+  await sync(left);
+  assert.equal(messages.length,3);
+  for(const {payload} of messages){
+    const mimeSize=4096+payload.length+2*Math.ceil(payload.length/76);
+    assert.ok(mimeSize<=3*1024*1024);
+  }
+  const firstPart=messages[1];
+  const delivery=tls?tls.fetch(0,Infinity).messages:messages;
+  const firstDelivered=delivery.find(message=>message.payload===firstPart.payload);
+  assert.ok(firstDelivered);
+  cutoff=firstDelivered.uid;
+  assert.match(await sync(right),/Не все части получены: 1/);
   assert.ok(!(await readdir(right.dir)).includes('binary.dat'));
-  cutoff=Infinity;await sync(right);
+  cutoff=Infinity;
+  assert.doesNotMatch(await sync(right),/Не все части получены/);
   assert.deepEqual(await readFile(join(right.dir,'binary.dat')),data);
   assert.equal(await readFile(join(right.dir,'budget.csv'),'utf8'),'name,amount\na,7');
   assert.ok((await stat(join(right.dir,'empty'))).isDirectory());
@@ -149,6 +166,37 @@ try{
     await writeFile(reordered,'recreated bytes');
     await sync(left);await sync(right);
     assert.equal(await readFile(join(right.dir,'reordered.txt'),'utf8'),'recreated bytes');
+
+    const raw=Buffer.from(key.split(':').at(-1),'base64');
+    const legacySource=createHash('sha256').update(raw).digest('hex').slice(0,32)
+      .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,'$1-$2-$3-$4-$5');
+    const legacyData=Buffer.from('original format');
+    const event={op:'file',id:crypto.randomUUID(),device:crypto.randomUUID(),path:'legacy.txt',base:null,
+      hash:createHash('sha256').update(legacyData).digest('hex'),time:Date.now(),size:legacyData.length};
+    const legacyHeader=Buffer.from('TESSERA2'),iv=randomBytes(12);
+    const legacyKey=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt']);
+    const legacyBody=Buffer.concat([Buffer.of(0),Buffer.from(JSON.stringify({event,part:0,count:1,body:legacyData.toString('base64')}))]);
+    const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:legacyHeader},legacyKey,legacyBody);
+    const payload=Buffer.concat([legacyHeader,iv,Buffer.from(ciphertext)]).toString('base64');
+    messages.push({uid:messages.length+1,source:legacySource,payload});
+    await sync(right);
+    assert.deepEqual(await readFile(join(right.dir,'legacy.txt')),legacyData);
+
+    const bulk=await device('bulk');
+    const bulkReceiver=await device('bulk-receiver');
+    await bulk.page.getByRole('button',{name:'Создать ключ'}).click();
+    await bulkReceiver.page.getByLabel('Ключ пространства').fill(await bulk.page.getByLabel('Ключ пространства').inputValue());
+    const text=Buffer.alloc(1024,65);
+    for(let n=0;n<1000;n++)await writeFile(join(bulk.dir,'note-'+n+'.txt'),text);
+    const beforeBulk=messages.length;
+    assert.match(await sync(bulk),/Почта приняла: 1000/);
+    assert.equal(messages.length-beforeBulk,1);
+    assert.match(await sync(bulkReceiver,120000),/Обновлено: 1000/);
+    const received=await readdir(bulkReceiver.dir);
+    assert.equal(received.length,1000);
+    for(const name of received)assert.deepEqual(await readFile(join(bulkReceiver.dir,name)),text);
+    messages.push({...messages.at(-1),uid:messages.length+1});
+    assert.match(await sync(bulkReceiver),/Обновлено: 0/);
   }
   console.log('Two isolated UI profiles passed snapshot, partial delivery, external edits, conflicts, exclusions, deletions and type changes.');
 }finally{await browser.close();server.close();await rm(temp,{recursive:true,force:true});}

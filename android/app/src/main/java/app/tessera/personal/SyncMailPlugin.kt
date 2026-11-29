@@ -35,8 +35,9 @@ class SyncMailPlugin : Plugin() {
     private class Channel(private val socket:SSLSocket) : AutoCloseable {
         val input=BufferedInputStream(socket.inputStream)
         private val out=BufferedOutputStream(socket.outputStream)
-        fun send(value:String) {
-            out.write(value.toByteArray(Charsets.US_ASCII));out.flush()
+        fun send(value:String,flush:Boolean=true) {
+            out.write(value.toByteArray(Charsets.US_ASCII))
+            if(flush)out.flush()
         }
         fun line(max:Int=16384):String {
             val out=ByteArrayOutputStream()
@@ -141,8 +142,8 @@ class SyncMailPlugin : Plugin() {
                     "Content-Transfer-Encoding: base64\r\nX-Tessera-Wire: 2\r\n"+
                     "X-Tessera-Kind: $kind\r\nX-Tessera-Source: $source\r\n"+
                     "X-Tessera-Id: $id\r\nX-Tessera-Offset: $offset\r\n\r\n"
-                ch.send(headers)
-                for(i in payload.indices step 76) ch.send(payload.substring(i,minOf(payload.length,i+76))+"\r\n")
+                ch.send(headers,flush=false)
+                for(i in payload.indices step 76) ch.send(payload.substring(i,minOf(payload.length,i+76))+"\r\n",flush=false)
                 ch.send(".\r\n");smtpResponse(ch,250)
                 ch.send("QUIT\r\n")
             }

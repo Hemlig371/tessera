@@ -138,6 +138,12 @@ pub async fn workspace_io(app:tauri::AppHandle,op:String,path:String,data:Option
         if op=="list"{let mut out=Vec::new();walk(&base,&base,&mut out)?;return Ok(json!(out))}
         let p=child(&base,&path)?;
         match op.as_str(){
+            "kind"=>match fs::symlink_metadata(&p){
+                Ok(m) if m.is_file()=>Ok(json!("file")),
+                Ok(m) if m.is_dir()=>Ok(json!("dir")),
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(Value::Null),
+                _=>Err("workspaceUnavailable".into()),
+            },
             "read"=>Ok(json!(STANDARD.encode(read(&p)?))),
             "mkdir"=>{fs::create_dir_all(p).map_err(failure)?;Ok(Value::Null)},
             "rmdir"=>{

@@ -9,11 +9,14 @@ export type State = {
 };
 export type Files = {
   list():Promise<Entry[]>; read(path:string):Promise<Uint8Array<ArrayBuffer>>;
+  kind(path:string):Promise<'file'|'dir'|null>;
   write(path:string,data:Uint8Array<ArrayBuffer>,expected:string|null):Promise<void>;
   mkdir(path:string):Promise<void>; remove(path:string,expected:string):Promise<void>; rmdir(path:string):Promise<void>
 };
 export type Packet = {event:Operation;part:number;count:number;body:string};
-export const partSize=240*1024;
+export type Transfer = {event:Operation;bytes:Uint8Array<ArrayBuffer>};
+export const legacyPartSize=240*1024;
+const batchBudget=2*1024*1024;
 export function b64(bytes:Uint8Array) {
   let text='';
   for(let i=0;i<bytes.length;i+=8192) text+=String.fromCharCode(...bytes.subarray(i,i+8192));
@@ -44,7 +47,7 @@ export function conflictPath(path:string,id:string) {
   return path.slice(0,pos)+' (conflict '+id+')'+path.slice(pos);
 }
 export async function collect(files:Files,state:State,limit:number,full:boolean,
-  send:(e:Operation,bytes:Uint8Array<ArrayBuffer>)=>Promise<void>,save:()=>Promise<void>) {
+  send:(batch:readonly Transfer[])=>Promise<void>,save:()=>Promise<void>) {
   const listing=await files.list();
   const rules=listing.some(e=>e.path==='.tesseraignore')?new TextDecoder().decode(await files.read('.tesseraignore')):'';
   const excluded=exclusions(rules);
@@ -53,12 +56,28 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
     /^\.tessera-(?:recovery-|stage-|[0-9a-f-]{36}\.(?:tmp|bak)$)/i.test(name));
   const present=new Set(listing.map(e=>e.path));
   let skipped=listing.filter(row=>oversized.has(row.path) && !excluded(row.path)).length;
-  state.outgoing??={};
+  const outgoing=state.outgoing??={};
+  const batch:Transfer[]=[];
+  const encoder=new TextEncoder();
+  let batchBytes=0;
+  async function flush(){
+    if(!batch.length)return;
+    await save();
+    await send(batch);
+    for(const {event} of batch){
+      delete outgoing[event.path];
+      state.known[event.path]=known(event);
+      state.seen[event.id]=true;
+    }
+    batch.length=0;
+    batchBytes=0;
+    await save();
+  }
   async function publish(path:string,op:Operation['op'],hash:string,time:number,bytes:Uint8Array<ArrayBuffer>) {
     const previous=state.known[path];
     const same=previous && !previous.deleted && previous.hash===hash && previous.dir===(op==='dir') && op!=='remove' && op!=='rmdir';
     const base=previous?.id??null;
-    const pending=state.outgoing![path];
+    const pending=outgoing[path];
     const origin=same?previous.origin:undefined;
     const replay=origin && pending && pending.id===base && pending.base===origin.base && pending.device===origin.device;
     const retry=pending && pending.op===op && pending.hash===hash && (replay || (pending.id!==base && pending.base===base));
@@ -66,10 +85,12 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
     // Multipart assembly requires the same metadata in every message with this ID.
     const event:Operation=retry?pending:{op,path,hash,time:same?previous.modifiedMs:time,size:bytes.length,
       id:origin&&base?base:crypto.randomUUID(),base:origin?origin.base:base,device:origin?origin.device:state.device};
-    state.outgoing![path]=event;await save();
-    await send(event,bytes);
-    delete state.outgoing![path];
-    state.known[path]=known(event); state.seen[event.id]=true; await save();
+    const size=bytes.length+encoder.encode(JSON.stringify(event)).length;
+    if(batchBytes+size>batchBudget)await flush();
+    outgoing[path]=event;
+    batch.push({event,bytes});
+    batchBytes+=size;
+    if(batchBytes>=batchBudget)await flush();
   }
   // Remove absent descendants before publishing a file that replaces their directory.
   for(const [path,prev] of Object.entries(state.known).sort(([a],[b])=>b.length-a.length)){
@@ -83,6 +104,7 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
     if(bytes.length>limit){skipped++;continue;}
     await publish(row.path,row.dir?'dir':'file',row.dir?'':await digest(bytes),row.time,bytes);
   }
+  await flush();
   return {ignore,skipped,rules};
 }
 export async function apply(files:Files,state:State,e:Operation,bytes:Uint8Array<ArrayBuffer>){
@@ -100,8 +122,7 @@ export async function apply(files:Files,state:State,e:Operation,bytes:Uint8Array
   }
   if(e.op==='dir'){
     if(prev && !prev.dir && !prev.deleted && prev.id===e.base){
-      const current=(await files.list()).find(entry=>entry.path===e.path);
-      if(current && !current.dir){
+      if(await files.kind(e.path)==='file'){
         await files.remove(e.path,prev.hash);
         result='removed';
       }
@@ -121,7 +142,7 @@ export async function apply(files:Files,state:State,e:Operation,bytes:Uint8Array
     }
   }else if(e.op==='remove'){
     if(prev && !prev.dir && !prev.deleted && prev.id===e.base){
-      if((await files.list()).some(x=>x.path===e.path && !x.dir)){
+      if(await files.kind(e.path)==='file'){
         await files.remove(e.path,prev.hash);
         result='removed';
       }
@@ -139,17 +160,17 @@ export async function apply(files:Files,state:State,e:Operation,bytes:Uint8Array
       const copy=conflictPath(e.path,displaced.id);
       const content=action==='keep-local-copy'?await files.read(e.path):bytes;
       if(await digest(content)!==displaced.hash)throw Error('workspaceChanged');
-      const existing=(await files.list()).find(x=>x.path===copy);
+      const existing=await files.kind(copy);
       if(!existing)await files.write(copy,content,null);
       else if(await digest(await files.read(copy))!==displaced.hash)throw Error('conflictNameOccupied');
       state.known[copy]={id:displaced.id,hash:displaced.hash,modifiedMs:displaced.modifiedMs,dir:false,deleted:false};
     }
     if(action==='apply'||action==='keep-local-copy'){
       if(local?.hash!==e.hash){
-        const present=(await files.list()).find(x=>x.path===e.path);
-        const actual=present && !present.dir?await digest(await files.read(e.path)):null;
+        const present=await files.kind(e.path);
+        const actual=present==='file'?await digest(await files.read(e.path)):null;
         if(actual!==e.hash){
-          if(fromDirectory && present?.dir)await files.rmdir(e.path);
+          if(fromDirectory && present==='dir')await files.rmdir(e.path);
           await files.write(e.path,bytes,fromDirectory?null:local?.hash??null);
           result??='updated';
         }

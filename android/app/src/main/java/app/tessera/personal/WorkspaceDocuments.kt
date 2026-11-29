@@ -94,6 +94,16 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
             return out
         }
         val names=parts(path)
+        if(op=="kind"){
+            var dir=root
+            for((index,name) in names.withIndex()){
+                val entry=children(dir).singleOrNull { it.name==name } ?:return null
+                if(index==names.lastIndex)return if(entry.dir)"dir" else "file"
+                if(!entry.dir)return null
+                dir=entry.uri
+            }
+            return null
+        }
         if(op=="mkdir"){descend(names,true);return null}
         val name=names.last()
         val parent=descend(names.dropLast(1),op=="write")

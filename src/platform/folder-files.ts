@@ -13,4 +13,5 @@ export const currentFolder=async()=>mobile?(await native.current()).path:await i
 export const chooseFolder=async()=>mobile?(await native.choose()).path:await invoke<string|null>('workspace_choose');
 export const finishWorkspace=()=>mobile?native.finish():invoke<void>('workspace_finish');
 export const files:Files={list:()=>io<Entry[]>('list'),read:async path=>un64(await io<string>('read',path)),
+  kind:async path=>(await io<'file'|'dir'|null>('kind',path))??null,
   write:(path,data,expected)=>io('write',path,b64(data),expected),mkdir:path=>io('mkdir',path),rmdir:path=>io('rmdir',path),remove:(path,expected)=>io('remove',path,null,expected)};

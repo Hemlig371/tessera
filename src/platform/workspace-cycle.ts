@@ -1,11 +1,13 @@
-import {apply,applyDeferredRemovals,b64,collect,digest,partSize,safePath,un64,type Packet,type State} from '../core/folder-sync';
+import {apply,applyDeferredRemovals,collect,digest,legacyPartSize,safePath,type Packet,type State} from '../core/folder-sync';
 import {parseSyncInvitation} from '../core/sync-pairing';
 import {importWorkspaceKey} from '../core/mail-packet';
+import {batchPartSize,packetBytes,sendBatch} from '../core/mail-batch';
 import {mailAccount} from '../core/mail-account';
 import {files} from './folder-files';
-import {decryptMailItem,fetchWorkspacePage,sendWorkspacePacket} from './workspace-mail';
+import {decryptMailItem,fetchWorkspacePage,sendWorkspacePacket,type Item} from './workspace-mail';
 
 const encoder=new TextEncoder();
+const decoder=new TextDecoder();
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const maxSize=64*1024*1024;
 type Journal=State & {cursor:number;validity:string|null;policy?:string;incomplete?:Record<string,number[]>};
@@ -24,77 +26,98 @@ function storeValue<T>(db:IDBDatabase,key:string,action:'get'|'put'|'delete',val
     tx.oncomplete=()=>ok(req.result);tx.onabort=()=>fail(tx.error);
   });
 }
-function validate(p:Packet){
-  const e=p.event;
+function validate(p:Packet,legacy:boolean){
+  const e=p?.event;
+  const size=legacy?legacyPartSize:batchPartSize;
   if(!e||!uuid.test(e.id)||!uuid.test(e.device)||!safePath(e.path)||!['file','dir','remove','rmdir'].includes(e.op)||
     (e.base!==null&&!uuid.test(e.base))||!Number.isSafeInteger(e.time)||!Number.isSafeInteger(e.size)||e.size<0||e.size>maxSize||
-    (e.op==='file'?!/^[0-9a-f]{64}$/.test(e.hash):e.size!==0)||p.count!==Math.max(1,Math.ceil(e.size/partSize))||
-    !Number.isInteger(p.part)||p.part<0||p.part>=p.count||typeof p.body!=='string'||
-    un64(p.body).length!==Math.min(partSize,e.size-p.part*partSize))throw Error('invalidPacket');
+    (e.op==='file'?!/^[0-9a-f]{64}$/.test(e.hash):e.size!==0)||
+    ((legacy||p.count!==1)&&p.count!==Math.max(1,Math.ceil(e.size/size)))||
+    !Number.isInteger(p.part)||p.part<0||p.part>=p.count||typeof p.body!=='string')throw Error('invalidPacket');
+}
+function workspaceSource(fingerprint:string){
+  return [fingerprint.slice(0,8),fingerprint.slice(8,12),fingerprint.slice(12,16),fingerprint.slice(16,20),fingerprint.slice(20,32)].join('-');
+}
+async function readMessage(item:Item,key:CryptoKey,legacy:boolean):Promise<Packet[]>{
+  const decoded=JSON.parse(decoder.decode(await decryptMailItem(item,key,legacy)));
+  const packets:Packet[]=legacy?[decoded]:decoded?.packets;
+  if(!Array.isArray(packets)||!packets.length)throw Error('invalidPacket');
+  for(const packet of packets)validate(packet,legacy);
+  if(packets.length>1&&packets.some(packet=>packet.count!==1))throw Error('invalidPacket');
+  return packets;
 }
 export async function synchronize(folder:string,address:string,password:string,invitation:string,limit:number,full:boolean,
   progress:(s:string)=>void){
   const raw=parseSyncInvitation(invitation), key=await importWorkspaceKey(raw), account=mailAccount(address,password);
   const fingerprint=await digest(raw);
-  const workspaceId=[fingerprint.slice(0,8),fingerprint.slice(8,12),fingerprint.slice(12,16),fingerprint.slice(16,20),fingerprint.slice(20,32)].join('-');
+  const legacySource=workspaceSource(fingerprint);
+  // Old clients can continue reading legacy mail without trying to parse a newer batch.
+  const batchSource=workspaceSource(await digest(encoder.encode('tessera-batch-v3:'+fingerprint)));
   const prefix=await digest(encoder.encode(JSON.stringify([folder,address.toLowerCase(),fingerprint])));
   const db=await openStore();
   try {
     const state:Journal=await storeValue<Journal|undefined>(db,prefix,'get')??{device:crypto.randomUUID(),known:{},seen:{},cursor:0,validity:null};
-    state.incomplete??={};
+    const incomplete=state.incomplete??={};
     const save=()=>storeValue<void>(db,prefix,'put',state);
     await save();
     let sent=0;
     const applied={updated:0,removed:0,conflict:0};
     const record=(outcome:Awaited<ReturnType<typeof apply>>)=>{if(outcome)applied[outcome]++;};
-    const {ignore,skipped,rules}=await collect(files,state,limit,full,async(event,bytes)=>{
-      const count=Math.max(1,Math.ceil(bytes.length/partSize));
-      for(let part=0;part<count;part++){
-        progress('Отправка · '+event.path+' · '+(part+1)+'/'+count);
-        const body=b64(bytes.subarray(part*partSize,(part+1)*partSize));
-        await sendWorkspacePacket(account,key,workspaceId,encoder.encode(JSON.stringify({event,part,count,body} satisfies Packet)));
-      }
-      sent++;
+    const {ignore,skipped,rules}=await collect(files,state,limit,full,async batch=>{
+      await sendBatch(key,batch,async wire=>{
+        progress('Отправка пакета');
+        await sendWorkspacePacket(account,batchSource,wire);
+      });
+      sent+=batch.length;
     },save);
     const policy=JSON.stringify([rules,limit]);
     if(state.policy!==policy){state.cursor=0;state.policy=policy;await save();}
     let excluded=skipped;
+    async function receive(item:Item,packet:Packet,legacy:boolean){
+      const event=packet.event;
+      if(state.seen[event.id])return;
+      if(ignore(event.path)||event.size>limit){excluded++;return;}
+      const size=legacy?legacyPartSize:batchPartSize;
+      let bytes=packetBytes(packet,size);
+      if(packet.count>1){
+        const transfer=legacy?event.id:event.id+':batch';
+        const stage=prefix+':'+transfer+':';
+        await storeValue(db,stage+packet.part,'put',item);
+        const prior=incomplete[transfer];
+        const arrived=Array.isArray(prior)?prior:[];
+        if(!arrived.includes(packet.part))arrived.push(packet.part);
+        incomplete[transfer]=arrived;
+        if(arrived.length!==packet.count)return;
+        bytes=new Uint8Array(event.size);
+        for(let part=0;part<packet.count;part++){
+          const saved=await storeValue<Item|undefined>(db,stage+part,'get');
+          if(!saved)throw Error('missingStagedPart');
+          const [block]=await readMessage(saved,key,legacy);
+          if(!block||block.part!==part||block.count!==packet.count||
+            JSON.stringify(block.event)!==JSON.stringify(event))throw Error('invalidParts');
+          bytes.set(packetBytes(block,size),part*size);
+        }
+      }
+      progress('Получение пакета');
+      record(await apply(files,state,event,bytes));
+      const stagedKeys:string[]=[];
+      for(const transfer of [event.id,event.id+':batch']){
+        for(const part of incomplete[transfer]??[])stagedKeys.push(prefix+':'+transfer+':'+part);
+        delete incomplete[transfer];
+      }
+      await save();
+      await applyDeferredRemovals(files,state,ignore,record,save);
+      for(const stagedKey of stagedKeys)await storeValue(db,stagedKey,'delete');
+    }
     for(;;){
       progress('Проверка входящих писем');
       const page=await fetchWorkspacePage(account,state.cursor);
       if(state.validity!==null && state.validity!==page.uidValidity){state.cursor=0;state.validity=page.uidValidity;await save();continue;}
       state.validity=page.uidValidity;
       for(const item of page.messages){
-        if(item.source!==workspaceId)continue;
-        const p:Packet=JSON.parse(new TextDecoder().decode(await decryptMailItem(item,key)));
-        validate(p);
-        const e=p.event;
-        if(state.seen[e.id])continue;
-        if(ignore(e.path)||e.size>limit){excluded++;continue;}
-        const stage=prefix+':'+e.id+':';
-        await storeValue(db,stage+p.part,'put',item);
-        const prior=state.incomplete[e.id];
-        const arrived=Array.isArray(prior)?prior:[];
-        if(!arrived.includes(p.part))arrived.push(p.part);
-        state.incomplete[e.id]=arrived;
-        if(arrived.length!==p.count)continue;
-        const parts:Packet[]=[];
-        for(let n=0;n<p.count;n++){
-          const staged=await storeValue<typeof item|undefined>(db,stage+n,'get');
-          if(!staged)break;
-          const block:Packet=JSON.parse(new TextDecoder().decode(await decryptMailItem(staged,key)));
-          if(JSON.stringify(block.event)!==JSON.stringify(e))throw Error('invalidParts');
-          parts.push(block);
-        }
-        if(parts.length!==p.count)throw Error('missingStagedPart');
-        delete state.incomplete[e.id];
-        const bytes=new Uint8Array(e.size);
-        for(const block of parts)bytes.set(un64(block.body),block.part*partSize);
-        progress('Получение · '+e.path);
-        record(await apply(files,state,e,bytes));
-        await save();
-        await applyDeferredRemovals(files,state,ignore,record,save);
-        for(let n=0;n<p.count;n++)await storeValue(db,stage+n,'delete');
+        const legacy=item.source===legacySource;
+        if(!legacy&&item.source!==batchSource)continue;
+        for(const packet of await readMessage(item,key,legacy))await receive(item,packet,legacy);
       }
       const next=Number(page.lastFetchedUid);
       if(!Number.isSafeInteger(next)||next<state.cursor)throw Error('invalidCursor');
@@ -102,7 +125,8 @@ export async function synchronize(folder:string,address:string,password:string,i
       state.cursor=next;await save();
     }
     await applyDeferredRemovals(files,state,ignore,record,save);
-    return {sent,...applied,skipped:excluded,pending:Object.keys(state.incomplete).length,
+    const pending=new Set(Object.keys(incomplete).map(transfer=>transfer.split(':')[0])).size;
+    return {sent,...applied,skipped:excluded,pending,
       deferred:Object.values(state.deferredRemovals??{}).filter(event=>!ignore(event.path)).length};
   }finally{db.close();}
 }

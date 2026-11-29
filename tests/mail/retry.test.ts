@@ -1,19 +1,24 @@
 import {expect,it} from 'vitest';
-import {apply,collect,digest,type Files,type Operation,type State} from '../../src/core/folder-sync';
+import {apply,collect,digest,type Files,type Operation,type State,type Transfer} from '../../src/core/folder-sync';
 
 it('reuses an event after an ambiguous SMTP outcome',async()=>{
   const bytes=new TextEncoder().encode('offline change');
   const files:Files={
-    list:async()=>[{path:'note.md',size:bytes.length,time:10,dir:false}],
-    read:async()=>bytes,write:async()=>{},remove:async()=>{},mkdir:async()=>{},rmdir:async()=>{}
+    list:async()=>['note.md','second.md'].map(path=>({path,size:bytes.length,time:10,dir:false})),
+    kind:async()=>null,read:async()=>bytes,write:async()=>{},remove:async()=>{},mkdir:async()=>{},rmdir:async()=>{}
   };
   const state:State={device:crypto.randomUUID(),known:{},seen:{}};
   const sent:Operation[]=[];
   const persist=async()=>{};
-  await expect(collect(files,state,100,false,async e=>{sent.push(e);throw Error('connection lost');},persist)).rejects.toThrow();
+  await expect(collect(files,state,100,false,async batch=>{
+    sent.push(...batch.map(({event})=>event));
+    throw Error('connection lost');
+  },persist)).rejects.toThrow();
+  expect(Object.keys(state.known)).toEqual([]);
+  expect(Object.keys(state.outgoing??{})).toEqual(['note.md','second.md']);
   const recovered=structuredClone(state);
-  await collect(files,recovered,100,false,async e=>{sent.push(e);},persist);
-  expect(sent[1]).toEqual(sent[0]);
+  await collect(files,recovered,100,false,async batch=>{sent.push(...batch.map(({event})=>event));},persist);
+  expect(sent.slice(2)).toEqual(sent.slice(0,2));
   expect(recovered.known['note.md']?.hash).toBe(await digest(bytes));
   expect(recovered.outgoing).toEqual({});
 });
@@ -22,7 +27,7 @@ it('preserves all multipart metadata when a different device resends a revision'
   const path='note.md';
   const files:Files={
     list:async()=>[{path,size:bytes.length,time:30,dir:false}],
-    read:async()=>bytes,write:async()=>{},remove:async()=>{},mkdir:async()=>{},rmdir:async()=>{}
+    kind:async()=>null,read:async()=>bytes,write:async()=>{},remove:async()=>{},mkdir:async()=>{},rmdir:async()=>{}
   };
   const incoming:Operation={op:'file',id:crypto.randomUUID(),device:crypto.randomUUID(),path,
     base:null,hash:await digest(bytes),time:10,size:bytes.length};
@@ -30,11 +35,11 @@ it('preserves all multipart metadata when a different device resends a revision'
   const persist=async()=>{};
   await apply(files,state,incoming,bytes);
   const sent:Operation[]=[];
-  await expect(collect(files,state,100,true,async e=>{
-    sent.push(e);
+  await expect(collect(files,state,100,true,async batch=>{
+    sent.push(...batch.map(({event})=>event));
     throw Error('connection lost');
   },persist)).rejects.toThrow();
-  await collect(files,structuredClone(state),100,false,async e=>{sent.push(e);},persist);
+  await collect(files,structuredClone(state),100,false,async batch=>{sent.push(...batch.map(({event})=>event));},persist);
   expect(sent).toEqual([incoming,incoming]);
 });
 
@@ -45,11 +50,11 @@ it('allocates a new revision when the old journal lacks the original metadata',a
   const id=crypto.randomUUID();
   const files:Files={
     list:async()=>[{path,size:bytes.length,time:30,dir:false}],
-    read:async()=>bytes,write:async()=>{},remove:async()=>{},mkdir:async()=>{},rmdir:async()=>{}
+    kind:async()=>null,read:async()=>bytes,write:async()=>{},remove:async()=>{},mkdir:async()=>{},rmdir:async()=>{}
   };
   const state:State={device:crypto.randomUUID(),known:{[path]:{id,hash,modifiedMs:10,dir:false,deleted:false}},seen:{}};
   const sent:Operation[]=[];
-  const send=async(e:Operation)=>{sent.push(e);};
+  const send=async(batch:readonly Transfer[])=>{sent.push(...batch.map(({event})=>event));};
   const persist=async()=>{};
   await collect(files,state,100,true,send,persist);
   await collect(files,state,100,true,send,persist);
@@ -61,7 +66,7 @@ it('allocates a new revision when the old journal lacks the original metadata',a
 
 it('excludes an oversized local file from incoming as well as outgoing changes',async()=>{
   const files:Files={list:async()=>[{path:'notes.csv',size:101,time:1,dir:false}],
-    read:async()=>{throw Error('unexpected read');},write:async()=>{},remove:async()=>{},mkdir:async()=>{},rmdir:async()=>{}};
+    kind:async()=>null,read:async()=>{throw Error('unexpected read');},write:async()=>{},remove:async()=>{},mkdir:async()=>{},rmdir:async()=>{}};
   const result=await collect(files,{device:'local',known:{},seen:{}},100,false,async()=>{throw Error('unexpected send');},async()=>{});
   expect(result.ignore('notes.csv')).toBe(true);
   expect(result.skipped).toBe(1);

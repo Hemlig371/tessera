@@ -24,10 +24,18 @@ const tls=process.env.TESSERA_TEST_CA?tlsMail(temp,process.env.TESSERA_TEST_CA):
 const messages=[];
 let cutoff=Infinity;
 let sendFailure;
-async function device(name){
+async function device(name,oneShot){
   const dir=join(temp,name);await mkdir(dir);
   const ctx=await browser.newContext();const page=await ctx.newPage();const secrets=new Map();
+  const reports=[];
+  if(oneShot){
+    secrets.set('mail-credentials',JSON.stringify({address:'test@mail.ru',password:'local-test-only'}));
+    secrets.set('group-key',oneShot);
+    await writeFile(join(dir,'one-shot.txt'),'one shot');
+  }
   await page.exposeFunction('nativeInvoke',async(cmd,arg)=>{
+    if(cmd==='workspace_quiet_launch')return !!oneShot;
+    if(cmd==='workspace_report_sync'){reports.push(arg.message);return;}
     if(cmd==='workspace_choose')return dir;
     if(cmd==='sync_secret_load')return secrets.get(arg.name)||null;
     if(cmd==='sync_secret_store'){secrets.set(arg.name,arg.value);return;}
@@ -68,9 +76,11 @@ async function device(name){
   });
   await page.addInitScript(()=>window.__TAURI_INTERNALS__={invoke:(cmd,args)=>window.nativeInvoke(cmd,args)});
   await page.goto('http://127.0.0.1:'+server.address().port);
-  await page.getByLabel('Почтовый адрес').fill('test@mail.ru');
-  await page.getByLabel('Пароль приложения').fill('local-test-only');
-  return {dir,page};
+  if(!oneShot){
+    await page.getByLabel('Почтовый адрес').fill('test@mail.ru');
+    await page.getByLabel('Пароль приложения').fill('local-test-only');
+  }
+  return {dir,page,reports};
 }
 async function syncStatus(d,timeout){
   await d.page.getByRole('button',{name:'Синхронизировать',exact:true}).click();
@@ -223,6 +233,11 @@ try{
     for(const name of received)assert.deepEqual(await readFile(join(bulkReceiver.dir,name)),text);
     messages.push({...messages.at(-1),uid:messages.length+1});
     assert.match(await sync(bulkReceiver),/Обновлено: 0/);
+
+    const quiet=await device('quiet','tessera-workspace:1:'+randomBytes(32).toString('base64'));
+    await quiet.page.getByText(/Почта приняла: 1/).waitFor();
+    await quiet.page.waitForFunction(()=>!document.querySelector('fieldset').disabled);
+    assert.deepEqual(quiet.reports,['Почта приняла: 1 · Обновлено: 0 · Удалено: 0 · Конфликтов: 0']);
   }
   console.log('Two isolated UI profiles passed snapshot, partial delivery, external edits, conflicts, exclusions, deletions and type changes.');
 }finally{await browser.close();server.close();await rm(temp,{recursive:true,force:true});}

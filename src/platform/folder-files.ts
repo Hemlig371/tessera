@@ -12,6 +12,13 @@ async function io<T>(op:string,path='',data:string|null=null,expected:string|nul
 export const currentFolder=async()=>mobile?(await native.current()).path:await io<string>('current');
 export const chooseFolder=async()=>mobile?(await native.choose()).path:await invoke<string|null>('workspace_choose');
 export const finishWorkspace=()=>mobile?native.finish():invoke<void>('workspace_finish');
+export async function withWorkspaceLock<T>(action:()=>Promise<T>){
+  if(!navigator.locks)return action();
+  return navigator.locks.request('tessera-sync',{ifAvailable:true},lock=>{
+    if(!lock)throw Error('syncInProgress');
+    return action();
+  });
+}
 export const files:Files={list:()=>io<Entry[]>('list'),read:async path=>un64(await io<string>('read',path)),
   kind:async path=>(await io<'file'|'dir'|null>('kind',path))??null,
   write:(path,data,expected)=>io('write',path,b64(data),expected),mkdir:path=>io('mkdir',path),rmdir:path=>io('rmdir',path),remove:(path,expected)=>io('remove',path,null,expected)};

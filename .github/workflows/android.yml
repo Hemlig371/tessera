@@ -69,6 +69,7 @@ jobs:
             sleep 8
             adb shell pidof app.tessera.personal
             if adb shell run-as app.tessera.personal id; then exit 1; fi
+            node tests/acceptance/android-quick.mjs
       - uses: actions/upload-artifact@v4
         with:
           name: tessera-android-release

@@ -1,10 +1,11 @@
-import {useEffect,useState} from 'react';
+import {useEffect,useEffectEvent,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {b64} from './core/folder-sync';
 import {mailAccount} from './core/mail-account';
 import {parseSyncInvitation} from './core/sync-pairing';
-import {chooseFolder,currentFolder,finishWorkspace} from './platform/folder-files';
+import {chooseFolder,currentFolder,finishWorkspace,withWorkspaceLock} from './platform/folder-files';
 import {syncSecretStore} from './platform/sync-secrets';
+import {listenForSync,quietLaunch,reportSync} from './platform/sync-launch';
 import {checkLocalWorkspace,synchronize} from './platform/workspace-cycle';
 import './ui/workspace.css';
 
@@ -14,8 +15,12 @@ function App(){
   const [limit,setLimit]=useState(Number(localStorage.getItem('limit')||16));
   const [status,setStatus]=useState(''),[busy,setBusy]=useState(false),[ready,setReady]=useState(false);
   const [localStatus,setLocalStatus]=useState('');
+  const [quiet,setQuiet]=useState(false);
+  const running=useRef(false);
+  const started=useRef(false);
   useEffect(()=>{(async()=>{
     try{
+      setQuiet(await quietLaunch().catch(()=>false));
       setFolder(await currentFolder().catch(()=>null)||'');
       const secure=syncSecretStore(), saved=await secure.load('mail-credentials');
       const invitation=await secure.load('group-key');
@@ -26,7 +31,7 @@ function App(){
     finally{setReady(true);}
   })();},[]);
   useEffect(()=>{
-    if(!ready||!folder||!address||!key||settings||busy||status)return;
+    if(!ready||!folder||!address||!key||settings||busy||status||quiet)return;
     const controller=new AbortController();
     setLocalStatus('Проверка локальной папки');
     checkLocalWorkspace(folder,address,key,limit*1024*1024,controller.signal).then(changed=>{
@@ -35,36 +40,69 @@ function App(){
       if(!controller.signal.aborted)setLocalStatus('Не удалось проверить локальную папку');
     });
     return ()=>controller.abort();
-  },[ready,folder,address,key,limit,settings,busy,status]);
-  async function run(full:boolean){
-    if(busy||!folder)return;
+  },[ready,folder,address,key,limit,settings,busy,status,quiet]);
+  const runRequested=useEffectEvent(()=>{
+    if(!ready)return;
+    if(folder&&address&&password&&key)void run(false,true);
+    else void presentReport('Сначала настройте рабочую папку, почту и ключ.');
+  });
+  useEffect(()=>{
+    if(!ready)return;
+    if(quiet&&!started.current){
+      started.current=true;
+      runRequested();
+    }
+    let active=true;
+    const stop=listenForSync(()=>{if(active)runRequested();}).catch(()=>undefined);
+    return ()=>{active=false;void stop.then(unlisten=>unlisten?.());};
+  },[ready,quiet]);
+  async function presentReport(message:string){
+    setStatus(message);
+    await reportSync(message).catch(()=>{});
+  }
+  async function run(full:boolean,notify=false){
+    if(running.current||!folder)return;
+    running.current=true;
     setBusy(true);
+    let message:string;
+    let close=false;
     try{
       mailAccount(address,password);parseSyncInvitation(key);
       if(!Number.isInteger(limit)||limit<1||limit>64)throw Error('limit');
-      const secure=syncSecretStore();
-      await secure.store('mail-credentials',JSON.stringify({address,password}));await secure.store('group-key',key);
-      localStorage.setItem('limit',String(limit));setSettings(false);setShow(false);setStatus('Проверка рабочей папки');
-      const result=await synchronize(folder,address,password,key,limit*1024*1024,full,setStatus);
+      const result=await withWorkspaceLock(async()=>{
+        if(await currentFolder()!==folder)throw Error('workspaceChanged');
+        const secure=syncSecretStore();
+        await secure.store('mail-credentials',JSON.stringify({address,password}));await secure.store('group-key',key);
+        localStorage.setItem('limit',String(limit));setSettings(false);setShow(false);setStatus('Проверка рабочей папки');
+        return synchronize(folder,address,password,key,limit*1024*1024,full,setStatus);
+      });
       const summary=['Почта приняла: '+result.sent,'Обновлено: '+result.updated,'Удалено: '+result.removed,'Конфликтов: '+result.conflict];
       if(result.skipped)summary.push('Пропущено: '+result.skipped);
       if(result.pending)summary.push('Не все части получены: '+result.pending);
       if(result.deferred)summary.push('Отложено удалений: '+result.deferred);
-      setStatus(summary.join(' · '));
-      if(!result.skipped && !result.conflict && !result.pending && !result.deferred && localStorage.getItem('auto-close')==='yes'){
-        await finishWorkspace().catch(()=>setStatus('Обмен завершён. Не удалось закрыть Tessera.'));
-      }
+      message=summary.join(' · ');
+      close=!result.skipped && !result.conflict && !result.pending && !result.deferred && localStorage.getItem('auto-close')==='yes';
     }catch(error){
       const code=typeof error==='string'?error:error instanceof Error?error.message:'';
-      if(code==='mailboxFull')setStatus('Почтовый ящик переполнен. Освободите место и повторите синхронизацию.');
-      else if(code==='mailSizeRejected')setStatus('Письмо превышает допустимый размер.');
-      else if(code==='mailStorageOrSizeRejected')setStatus('Почтовый сервер отклонил письмо. Проверьте квоту ящика и ограничение размера письма.');
-      else setStatus('Обмен не завершён. Проверьте доступ к папке, ключ и настройки почты.');
+      if(code==='mailboxFull')message='Почтовый ящик переполнен. Освободите место и повторите синхронизацию.';
+      else if(code==='syncInProgress')message='Синхронизация уже идёт.';
+      else if(code==='mailSizeRejected')message='Письмо превышает допустимый размер.';
+      else if(code==='mailStorageOrSizeRejected')message='Почтовый сервер отклонил письмо. Проверьте квоту ящика и ограничение размера письма.';
+      else message='Обмен не завершён. Проверьте доступ к папке, ключ и настройки почты.';
     }
-    finally{setBusy(false);}
+    try{
+      if(notify)await presentReport(message);
+      else{
+        setStatus(message);
+        if(close)await finishWorkspace().catch(()=>setStatus('Обмен завершён. Не удалось закрыть Tessera.'));
+      }
+    }finally{
+      running.current=false;
+      setBusy(false);
+    }
   }
   return <main><header>Tessera</header><fieldset disabled={busy||!ready}><section><h1>Рабочая папка</h1>
-    {folder && <p>{folder}</p>}<button onClick={async()=>{try {const p=await chooseFolder();if(p){setFolder(p);setStatus('');}}catch{setStatus('Папка недоступна');}}}>{folder?'Изменить папку':'Выбрать папку'}</button></section>
+    {folder && <p>{folder}</p>}<button onClick={async()=>{try {const p=await withWorkspaceLock(chooseFolder);if(p){setFolder(p);setStatus('');}}catch(error){setStatus(error instanceof Error&&error.message==='syncInProgress'?'Синхронизация уже идёт.':'Папка недоступна');}}}>{folder?'Изменить папку':'Выбрать папку'}</button></section>
     <section><button onClick={()=>setSettings(!settings)}>Подключение</button>{settings&&<div className="fields">
     <label>Почтовый адрес<input type="email" value={address} onChange={e=>setAddress(e.target.value)}/></label>
     <label>Пароль приложения<input type="password" value={password} onChange={e=>setPassword(e.target.value)}/></label>

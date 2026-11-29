@@ -18,7 +18,7 @@ const profile=join(windows?process.env.APPDATA:join(homedir(),'Library','Applica
 const curlPath=windows?join(process.env.SystemRoot,'System32','curl.exe'):'/usr/bin/curl';
 const vault=fileURLToPath(new URL('./windows-vault.ps1',import.meta.url));
 const ps=(...args)=>execFileSync('powershell.exe',['-NoProfile','-NonInteractive',...args],{stdio:'ignore'});
-let thumbprint;
+let trustedCert;
 const config=join(profile,'workspace.path');
 const prior=await readFile(config).catch(error=>{if(error.code==='ENOENT')return null;throw error;});
 const cert=join(dir,'cert.pem'), store=join(dir,'server.p12'), jar=join(dir,'greenmail.jar');
@@ -49,9 +49,8 @@ try{
   if(windows){
     const windowsCert=join(dir,'cert.cer');
     await writeFile(windowsCert,new X509Certificate(await readFile(cert)).raw);
-    ps('-Command',"$ErrorActionPreference='Stop'; Import-Certificate -FilePath '"+
-      windowsCert.replaceAll("'","''")+"' -CertStoreLocation 'Cert:\\CurrentUser\\Root' | Out-Null");
-    thumbprint=new X509Certificate(await readFile(cert)).fingerprint.replaceAll(':','');
+    ps('-ExecutionPolicy','Bypass','-File',vault,'trust',windowsCert);
+    trustedCert=windowsCert;
   }
   const download=await fetch('https://repo.maven.apache.org/maven2/com/icegreen/greenmail-standalone/2.1.15/greenmail-standalone-2.1.15.jar');
   assert.ok(download.ok);
@@ -100,7 +99,8 @@ try{
   ]){
     const target='app.tessera.personal.workspace.v1.'+name;
     if(windows)execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',vault,'store',target],{input:value,stdio:['pipe','ignore','ignore']});
-    else execFileSync('security',['add-generic-password','-a','tessera','-s',target,'-w',value,'-T',binary],{stdio:'ignore'});
+    // The records are random fixtures on a disposable hosted runner. Avoid a Keychain UI prompt.
+    else execFileSync('security',['add-generic-password','-a','tessera','-s',target,'-w',value,'-A'],{stdio:'ignore'});
     targets.push(target);
   }
   await mkdir(profile,{recursive:true});
@@ -140,7 +140,7 @@ try{
     if(windows)ps('-ExecutionPolicy','Bypass','-File',vault,'remove',target);
     else execFileSync('security',['delete-generic-password','-a','tessera','-s',target],{stdio:'ignore'});
   }
-  if(thumbprint)ps('-Command','Remove-Item Cert:\\CurrentUser\\Root\\'+thumbprint+' -ErrorAction SilentlyContinue');
+  if(trustedCert)ps('-ExecutionPolicy','Bypass','-File',vault,'untrust',trustedCert);
   if(prior===null)await rm(config,{force:true});
   else await writeFile(config,prior);
   await rm(dir,{recursive:true,force:true});

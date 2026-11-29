@@ -138,7 +138,7 @@ class SyncMailPlugin : Plugin() {
                 ch.send("DATA\r\n");smtpResponse(ch,354)
                 val headers="From: <$address>\r\nTo: <$address>\r\nSubject: Sync data\r\n"+
                     "MIME-Version: 1.0\r\nContent-Type: application/octet-stream\r\n"+
-                    "Content-Transfer-Encoding: base64\r\nX-Tessera-Wire: 1\r\n"+
+                    "Content-Transfer-Encoding: base64\r\nX-Tessera-Wire: 2\r\n"+
                     "X-Tessera-Kind: $kind\r\nX-Tessera-Source: $source\r\n"+
                     "X-Tessera-Id: $id\r\nX-Tessera-Offset: $offset\r\n\r\n"
                 ch.send(headers)
@@ -190,7 +190,7 @@ class SyncMailPlugin : Plugin() {
                 val found=ArrayList<Long>()
                 val start=after.toLong()+1
                 val end=minOf(uidNext-1,start+511)
-                if(start<=end) imap(ch,"a03","UID SEARCH UID $start:$end HEADER X-Tessera-Wire 1") { line,_ ->
+                if(start<=end) imap(ch,"a03","UID SEARCH UID $start:$end HEADER X-Tessera-Wire 2") { line,_ ->
                     if(line.startsWith("* SEARCH",true)) {
                         for(s in line.removePrefix("* SEARCH").trim().split(" "))
                             s.toLongOrNull()?.let { if(it>after) found.add(it) }
@@ -206,7 +206,7 @@ class SyncMailPlugin : Plugin() {
                             val split=mime.indexOf("\r\n\r\n")
                             if(split>=0) {
                                 val head=mime.substring(0,split)
-                                if(head.contains("X-Tessera-Wire: 1",true)) {
+                                if(head.contains("X-Tessera-Wire: 2",true)) {
                                     fun field(name:String):String?=Regex("(?im)^"+Regex.escape(name)+": ([^\\r\\n]+)").find(head)?.groupValues?.get(1)?.trim()
                                     val kind=field("X-Tessera-Kind")
                                     val source=field("X-Tessera-Source")

@@ -60,7 +60,7 @@ fn mime(args:&Value)->Result<String,String>{
         !payload.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'+'||b==b'/'||b==b'='){
         return Err("mailTransportFailed".into());
     }
-    let mut out=format!("From: <{addr}>\r\nTo: <{addr}>\r\nSubject: Sync data\r\nMIME-Version: 1.0\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\nX-Tessera-Wire: 1\r\nX-Tessera-Kind: {kind}\r\nX-Tessera-Source: {source}\r\nX-Tessera-Id: {id}\r\nX-Tessera-Offset: {offset}\r\n\r\n");
+    let mut out=format!("From: <{addr}>\r\nTo: <{addr}>\r\nSubject: Sync data\r\nMIME-Version: 1.0\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\nX-Tessera-Wire: 2\r\nX-Tessera-Kind: {kind}\r\nX-Tessera-Source: {source}\r\nX-Tessera-Id: {id}\r\nX-Tessera-Offset: {offset}\r\n\r\n");
     for row in payload.as_bytes().chunks(76){
         out.push_str(std::str::from_utf8(row).map_err(|_|"mailTransportFailed")?);
         out.push_str("\r\n");
@@ -115,7 +115,7 @@ fn header<'a>(head:&'a str,key:&str)->Option<&'a str>{
 }
 fn message(uid:u64,text:&str)->Option<Value>{
     let (head,data)=text.split_once("\r\n\r\n").or_else(||text.split_once("\n\n"))?;
-    if header(head,"X-Tessera-Wire")?!="1"{return None;}
+    if header(head,"X-Tessera-Wire")?!="2"{return None;}
     let kind=header(head,"X-Tessera-Kind")?;
     let source=header(head,"X-Tessera-Source")?;
     let id=header(head,"X-Tessera-Id")?;
@@ -143,7 +143,7 @@ pub async fn sync_mail_fetch(args:Value)->Result<Value,String>{
         let mut received=Vec::new();
         let mut last=after;
         if start<=end{
-            let cmd=format!("UID SEARCH UID {start}:{end} HEADER X-Tessera-Wire 1");
+            let cmd=format!("UID SEARCH UID {start}:{end} HEADER X-Tessera-Wire 2");
             let found=search_ids(&curl(&a,"imaps","INBOX",&["--request",&cmd])?,after,end);
             for uid in found.iter().take(limit){
                 last=*uid;
@@ -169,12 +169,12 @@ mod tests{
             "address":"sync@example.org","payload":"Y2lwaGVydGV4dA=="});
         let sent=mime(&payload).unwrap();
         assert!(sent.contains("Subject: Sync data"));
-        assert!(sent.contains("X-Tessera-Wire: 1"));
+        assert!(sent.contains("X-Tessera-Wire: 2"));
         assert!(!sent.contains("private plaintext"));
         assert!(message(1,&sent).is_some());
         let mut forged=payload.clone();
-        forged["source"]=json!("bad\\r\\nX-Tessera-Wire: 1");
+        forged["source"]=json!("bad\\r\\nX-Tessera-Wire: 2");
         assert!(mime(&forged).is_err());
-        assert!(message(1,"X-Tessera-Wire: 1\\r\\nX-Tessera-Kind: packet\\r\\n\\r\\nYWJj").is_none());
+        assert!(message(1,"X-Tessera-Wire: 2\\r\\nX-Tessera-Kind: packet\\r\\n\\r\\nYWJj").is_none());
     }
 }

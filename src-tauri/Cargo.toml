@@ -1,7 +1,7 @@
 [package]
 name = "tessera"
-version = "0.24.0"
-description = "Tessera personal local-first database"
+version = "0.25.0"
+description = "Encrypted folder synchronization over email"
 edition = "2021"
 license = "MIT"
 

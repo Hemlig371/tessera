@@ -3865,7 +3865,7 @@ dependencies = [
 
 [[package]]
 name = "tessera"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "base64 0.21.7",
  "serde_json",

@@ -8,7 +8,7 @@ import {decryptMailItem,fetchWorkspacePage,sendWorkspacePacket} from './workspac
 const encoder=new TextEncoder();
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const maxSize=64*1024*1024;
-type Journal=State & {cursor:number;validity:string|null;policy?:string;incomplete?:Record<string,boolean>};
+type Journal=State & {cursor:number;validity:string|null;policy?:string;incomplete?:Record<string,number[]>};
 async function openStore(){
   return new Promise<IDBDatabase>((ok,fail)=>{
     const request=indexedDB.open('workspace-files-v1',1);
@@ -71,6 +71,11 @@ export async function synchronize(folder:string,address:string,password:string,i
         if(ignore(e.path)||e.size>limit){excluded++;continue;}
         const stage=prefix+':'+e.id+':';
         await storeValue(db,stage+p.part,'put',item);
+        const prior=state.incomplete[e.id];
+        const arrived=Array.isArray(prior)?prior:[];
+        if(!arrived.includes(p.part))arrived.push(p.part);
+        state.incomplete[e.id]=arrived;
+        if(arrived.length!==p.count)continue;
         const parts:Packet[]=[];
         for(let n=0;n<p.count;n++){
           const staged=await storeValue<typeof item|undefined>(db,stage+n,'get');
@@ -79,7 +84,7 @@ export async function synchronize(folder:string,address:string,password:string,i
           if(JSON.stringify(block.event)!==JSON.stringify(e))throw Error('invalidParts');
           parts.push(block);
         }
-        if(parts.length!==p.count){state.incomplete[e.id]=true;continue;}
+        if(parts.length!==p.count)throw Error('missingStagedPart');
         delete state.incomplete[e.id];
         const bytes=new Uint8Array(e.size);
         for(const block of parts)bytes.set(un64(block.body),block.part*partSize);

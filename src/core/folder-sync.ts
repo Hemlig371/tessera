@@ -3,7 +3,7 @@ import {resolveFileChange,type FileRevision} from './file-revisions';
 export type Entry = {path:string;dir:boolean;size:number;time:number};
 export type Operation = {op:'file'|'remove'|'dir'|'rmdir';id:string;device:string;path:string;base:string|null;hash:string;time:number;size:number};
 type Known = FileRevision & {dir:boolean;deleted:boolean};
-export type State = {device:string; known:Record<string,Known>; seen:Record<string,boolean>};
+export type State = {device:string; known:Record<string,Known>; seen:Record<string,boolean>; outgoing?:Record<string,Operation>};
 export type Files = {
   list():Promise<Entry[]>; read(path:string):Promise<Uint8Array<ArrayBuffer>>;
   write(path:string,data:Uint8Array<ArrayBuffer>,expected:string|null):Promise<void>;
@@ -43,16 +43,23 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
   send:(e:Operation,bytes:Uint8Array<ArrayBuffer>)=>Promise<void>,save:()=>Promise<void>) {
   const listing=await files.list();
   const rules=listing.some(e=>e.path==='.tesseraignore')?new TextDecoder().decode(await files.read('.tesseraignore')):'';
-  const ignore=exclusions(rules);
+  const excluded=exclusions(rules);
+  const oversized=new Set(listing.filter(row=>!row.dir && row.size>limit).map(row=>row.path));
+  const ignore=(path:string)=>excluded(path)||oversized.has(path);
   const present=new Set(listing.map(e=>e.path));
-  let skipped=0;
+  let skipped=listing.filter(row=>oversized.has(row.path) && !excluded(row.path)).length;
+  state.outgoing??={};
   async function publish(path:string,op:Operation['op'],hash:string,time:number,bytes:Uint8Array<ArrayBuffer>) {
     const previous=state.known[path];
     const same=previous && !previous.deleted && previous.hash===hash && previous.dir===(op==='dir') && op!=='remove' && op!=='rmdir';
     if(same && !full)return;
-    const event:Operation={op,path,hash,time:same?previous.modifiedMs:time,size:bytes.length,device:state.device,
+    const pending=state.outgoing![path];
+    const reuse=pending && pending.op===op && pending.hash===hash && pending.base===(previous?.id??null);
+    const event:Operation=reuse?pending:{op,path,hash,time:same?previous.modifiedMs:time,size:bytes.length,device:state.device,
       id:same?previous.id:crypto.randomUUID(),base:previous?.id??null};
+    state.outgoing![path]=event;await save();
     await send(event,bytes);
+    delete state.outgoing![path];
     state.known[path]=known(event); state.seen[event.id]=true; await save();
   }
   for(const row of listing) {

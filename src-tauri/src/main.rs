@@ -33,7 +33,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             workspace::workspace_finish, workspace::workspace_choose, workspace::workspace_io,
-            sync_launch::workspace_quiet_launch, sync_launch::workspace_report_sync,
+            sync_launch::workspace_launch_mode, sync_launch::workspace_report_sync,
             sync_launch::workspace_hide_quiet_window,
             sync_secrets::sync_secret_store, sync_secrets::sync_secret_load,
             sync_secrets::sync_secret_remove, sync_mail::sync_mail_send, sync_mail::sync_mail_fetch

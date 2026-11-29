@@ -24,7 +24,8 @@ const cert=join(dir,'cert.pem'), store=join(dir,'server.p12'), jar=join(dir,'gre
 const address='installed@mail.ru', password='isolated-ci-password';
 const targets=[];
 const sockets=new Set();
-let server,app,proxy;
+let server,app,proxy,priorKeychains;
+const keychain=join(dir,'tessera.keychain-db');
 const tunnelCounts={smtp:0,imap:0};
 let appStatus='';
 const destinations=new Map([['smtp.mail.ru:465',3465],['imap.mail.ru:993',3993]]);
@@ -86,6 +87,14 @@ try{
   await new Promise(resolve=>proxy.listen(0,'127.0.0.1',resolve));
   const proxyUrl='http://127.0.0.1:'+proxy.address().port;
   const env={...process.env,ALL_PROXY:proxyUrl,all_proxy:proxyUrl,NO_PROXY:'',no_proxy:'',CURL_CA_BUNDLE:cert};
+  if(!windows){
+    priorKeychains=execFileSync('security',['list-keychains','-d','user'],{encoding:'utf8'})
+      .trim().split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line.trim()));
+    const keychainPassword=randomBytes(24).toString('hex');
+    execFileSync('security',['create-keychain','-p',keychainPassword,keychain],{stdio:'ignore'});
+    execFileSync('security',['unlock-keychain','-p',keychainPassword,keychain],{stdio:'ignore'});
+    execFileSync('security',['list-keychains','-d','user','-s',keychain,...priorKeychains],{stdio:'ignore'});
+  }
   for(const [name,value] of [
     ['mail-credentials',JSON.stringify({address,password})],
     ['group-key','tessera-workspace:1:'+randomBytes(32).toString('base64')],
@@ -93,7 +102,7 @@ try{
     const target='app.tessera.personal.workspace.v1.'+name;
     if(windows)execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',vault,'store',target],{input:value,stdio:['pipe','ignore','ignore'],timeout:15000});
     // The records are random fixtures on a disposable hosted runner. Avoid a Keychain UI prompt.
-    else execFileSync('security',['add-generic-password','-a','tessera','-s',target,'-w',value,'-A'],{stdio:'ignore'});
+    else execFileSync('security',['add-generic-password','-a','tessera','-s',target,'-w',value,'-A',keychain],{stdio:'ignore'});
     targets.push(target);
   }
   await mkdir(profile,{recursive:true});
@@ -121,7 +130,7 @@ try{
   },'Packaged desktop app did not restore the exact file');
   console.log('Packaged desktop app passed a binary round trip through isolated SMTPS and IMAPS.');
 }catch(error){
-  const status=appStatus.split(/\r?\n/).filter(line=>/^(Tessera: sync settings loaded|Почта приняла:|Обмен не завершён|Сначала настройте|Не удалось)/.test(line));
+  const status=appStatus.split(/\r?\n/).filter(line=>/^(Tessera: sync (?:frontend connected|settings loaded)|Почта приняла:|Обмен не завершён|Сначала настройте|Не удалось)/.test(line));
   console.error('Installed-app diagnosis', {tunnelCounts,exitCode:app?.exitCode,status});
   throw error;
 }finally{
@@ -131,7 +140,10 @@ try{
   await stop(server);
   for(const target of targets){
     if(windows)ps('-ExecutionPolicy','Bypass','-File',vault,'remove',target);
-    else execFileSync('security',['delete-generic-password','-a','tessera','-s',target],{stdio:'ignore'});
+  }
+  if(priorKeychains){
+    execFileSync('security',['list-keychains','-d','user','-s',...priorKeychains],{stdio:'ignore'});
+    execFileSync('security',['delete-keychain',keychain],{stdio:'ignore'});
   }
   if(prior===null)await rm(config,{force:true});
   else await writeFile(config,prior);

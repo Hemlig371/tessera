@@ -4,9 +4,17 @@ pub fn requested(arguments: impl IntoIterator<Item=String>) -> bool {
     arguments.into_iter().skip(1).any(|argument|argument=="--sync")
 }
 
-#[tauri::command]
 pub fn workspace_quiet_launch() -> bool {
     requested(std::env::args())
+}
+
+#[tauri::command]
+pub fn workspace_launch_mode() -> bool {
+    let quiet = workspace_quiet_launch();
+    if quiet {
+        eprintln!("Tessera: sync frontend connected");
+    }
+    quiet
 }
 
 #[tauri::command]

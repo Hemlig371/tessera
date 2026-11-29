@@ -27,6 +27,7 @@ export async function digest(bytes:Uint8Array<ArrayBuffer>) {
 }
 export function safePath(path:string) {
   return path.length>0 && path.length<4096 && path.split('/').every(p=>p && p!=='.' && p!=='..' &&
+  // eslint-disable-next-line no-control-regex -- Control characters are forbidden in portable filenames.
     !/[\\:<>"|?*\x00-\x1f\x7f-\x9f]/.test(p) && !/[. ]$/.test(p) &&
     !/^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$/i.test(p.split('.')[0]?.trimEnd()??'') &&
     !['__proto__','prototype','constructor'].includes(p));

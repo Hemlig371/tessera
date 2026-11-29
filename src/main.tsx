@@ -14,7 +14,7 @@ function App(){
   const [key,setKey]=useState(''),[show,setShow]=useState(false),[settings,setSettings]=useState(true);
   const [limit,setLimit]=useState(Number(localStorage.getItem('limit')||16));
   const [status,setStatus]=useState(''),[busy,setBusy]=useState(false),[ready,setReady]=useState(false);
-  const [localStatus,setLocalStatus]=useState('');
+  const [localStatus,setLocalStatus]=useState('Проверка локальной папки');
   const [quiet,setQuiet]=useState(false);
   const running=useRef(false);
   const started=useRef(false);
@@ -33,7 +33,6 @@ function App(){
   useEffect(()=>{
     if(!ready||!folder||!address||!key||settings||busy||status||quiet)return;
     const controller=new AbortController();
-    setLocalStatus('Проверка локальной папки');
     checkLocalWorkspace(folder,address,key,limit*1024*1024,controller.signal).then(changed=>{
       if(!controller.signal.aborted)setLocalStatus(changed?'Есть локальные изменения':'Локальных изменений нет');
     }).catch(()=>{

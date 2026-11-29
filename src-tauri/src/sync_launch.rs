@@ -35,7 +35,10 @@ fn notify(identifier:&str,message:&str)->bool{
     #[cfg(windows)]
     notification.app_id(identifier);
     #[cfg(target_os="macos")]
-    if notify_rust::set_application(identifier).is_err(){return false;}
+    {
+        static CONFIGURED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        if !*CONFIGURED.get_or_init(||notify_rust::set_application(identifier).is_ok()){return false;}
+    }
     notification.show().is_ok()
 }
 

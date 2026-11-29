@@ -132,6 +132,16 @@ export async function apply(files:Files,state:State,e:Operation,bytes:Uint8Array
   if(state.seen[e.id])return;
   let result:'updated'|'removed'|'conflict'|undefined;
   const prev=state.known[e.path];
+  if(e.op==='file'||e.op==='dir'){
+    const parents=e.path.split('/');
+    parents.pop();
+    let ancestor='';
+    for(const component of parents){
+      ancestor=ancestor?ancestor+'/'+component:component;
+      const tracked=state.known[ancestor];
+      if(tracked&&!tracked.deleted&&!tracked.dir&&await files.kind(ancestor)==='file')return 'deferred';
+    }
+  }
   function deferRemoval(){
     state.deferredRemovals??={};
     state.deferredRemovals[e.id]=e;
@@ -141,11 +151,10 @@ export async function apply(files:Files,state:State,e:Operation,bytes:Uint8Array
     return;
   }
   if(e.op==='dir'){
-    if(prev && !prev.dir && !prev.deleted && prev.id===e.base){
-      if(await files.kind(e.path)==='file'){
-        await files.remove(e.path,prev.hash);
-        result='removed';
-      }
+    if(await files.kind(e.path)==='file'){
+      if(!prev||prev.dir||prev.deleted||prev.id!==e.base)return 'deferred';
+      await files.remove(e.path,prev.hash);
+      result='removed';
     }
     await files.mkdir(e.path);
     state.known[e.path]=known(e);
@@ -171,9 +180,11 @@ export async function apply(files:Files,state:State,e:Operation,bytes:Uint8Array
   }else{
     if(await digest(bytes)!==e.hash || bytes.length!==e.size)throw Error('invalidFile');
     const fromDirectory=prev?.dir && !prev.deleted && prev.id===e.base;
+    const present=await files.kind(e.path);
     const local=prev && !prev.deleted?prev:null;
     const concurrentWithDeletion=!!prev?.deleted && prev.id!==e.base;
-    const action=resolveFileChange(local,{kind:'write',base:e.base,revision:known(e)},false,concurrentWithDeletion);
+    const action=present==='dir'&&!fromDirectory?'keep-incoming-copy':
+      resolveFileChange(local,{kind:'write',base:e.base,revision:known(e)},false,concurrentWithDeletion);
     if(action==='keep-local-copy' || action==='keep-incoming-copy'){
       result='conflict';
       const displaced=action==='keep-local-copy'?local!:known(e);
@@ -187,10 +198,12 @@ export async function apply(files:Files,state:State,e:Operation,bytes:Uint8Array
     }
     if(action==='apply'||action==='keep-local-copy'){
       if(local?.hash!==e.hash){
-        const present=await files.kind(e.path);
         const actual=present==='file'?await digest(await files.read(e.path)):null;
         if(actual!==e.hash){
-          if(fromDirectory && present==='dir')await files.rmdir(e.path);
+          if(fromDirectory && present==='dir'){
+            if((await files.list()).some(entry=>entry.path.startsWith(e.path+'/')))return 'deferred';
+            await files.rmdir(e.path);
+          }
           await files.write(e.path,bytes,fromDirectory?null:local?.hash??null);
           result??='updated';
         }

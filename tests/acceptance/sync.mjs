@@ -202,21 +202,34 @@ try{
     const raw=Buffer.from(key.split(':').at(-1),'base64');
     const fingerprint=createHash('sha256').update(raw).digest('hex');
     const legacyKey=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt']);
-    for(const format of [2,3]){
+    async function inject(path,{format=2,op='file',base=null,data=Buffer.from('original format')}={}){
       const hash=format===2?fingerprint:createHash('sha256').update('tessera-batch-v3:'+fingerprint).digest('hex');
       const source=hash.slice(0,32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,'$1-$2-$3-$4-$5');
-      const data=Buffer.from('original format');
-      const event={op:'file',id:crypto.randomUUID(),device:crypto.randomUUID(),path:'legacy-'+format+'.txt',base:null,
-        hash:createHash('sha256').update(data).digest('hex'),time:Date.now(),size:data.length};
+      const event={op,id:crypto.randomUUID(),device:crypto.randomUUID(),path,base,
+        hash:op==='file'?createHash('sha256').update(data).digest('hex'):'',time:Date.now(),size:data.length};
       const header=Buffer.from('TESSERA'+format),iv=randomBytes(12);
       const packet={event,part:0,count:1,body:data.toString('base64')};
       const body=Buffer.concat([Buffer.of(0),Buffer.from(JSON.stringify(format===2?packet:{packets:[packet]}))]);
       const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:header},legacyKey,body);
       const payload=Buffer.concat([header,iv,Buffer.from(ciphertext)]).toString('base64');
       messages.push({uid:messages.length+1,source,payload});
+      return event.id;
     }
+    for(const format of [2,3])await inject('legacy-'+format+'.txt',{format});
     await sync(right);
     for(const format of [2,3])assert.equal(await readFile(join(right.dir,'legacy-'+format+'.txt'),'utf8'),'original format');
+    const directory=await inject('waiting',{op:'dir',data:Buffer.alloc(0)});
+    const oldChild=await inject('waiting/child.txt',{data:Buffer.from('must stay until removal')});
+    await sync(right);
+    await inject('waiting',{base:directory,data:Buffer.from('replacement file')});
+    await inject('unrelated.txt',{data:Buffer.from('unrelated event')});
+    assert.match(await sync(right),/Отложено изменений: 1/);
+    assert.equal(await readFile(join(right.dir,'waiting','child.txt'),'utf8'),'must stay until removal');
+    assert.equal(await readFile(join(right.dir,'unrelated.txt'),'utf8'),'unrelated event');
+    await right.page.reload();
+    await inject('waiting/child.txt',{op:'remove',base:oldChild,data:Buffer.alloc(0)});
+    assert.doesNotMatch(await sync(right),/Отложено изменений/);
+    assert.equal(await readFile(join(right.dir,'waiting'),'utf8'),'replacement file');
 
     const bulk=await device('bulk');
     const bulkReceiver=await device('bulk-receiver');

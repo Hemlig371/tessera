@@ -41,6 +41,16 @@ jobs:
           Start-Sleep -Seconds 8
           if ($app.HasExited) { throw "Application exited" }
           Stop-Process -Id $app.Id
+          $app.WaitForExit()
+          $quick = Start-Process $exe.FullName -ArgumentList "--sync" -PassThru
+          if (-not $quick.WaitForExit(20000)) {
+            $quick.Refresh()
+            $visible = $quick.MainWindowHandle -ne [IntPtr]::Zero
+            Stop-Process -Id $quick.Id
+            if (-not $visible) { throw "One-shot sync neither exited nor exposed its result" }
+          } elseif ($quick.ExitCode -ne 0) {
+            throw "One-shot sync failed to launch"
+          }
       - name: Mount and launch macOS application
         if: runner.os == 'macOS'
         run: |

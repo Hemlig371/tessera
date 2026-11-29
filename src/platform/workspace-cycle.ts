@@ -10,7 +10,8 @@ const encoder=new TextEncoder();
 const decoder=new TextDecoder();
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const maxSize=64*1024*1024;
-type Journal=State & {cursor:number;validity:string|null;policy?:string;incomplete?:Record<string,number[]>};
+type Journal=State & {cursor:number;validity:string|null;policy?:string;incomplete?:Record<string,number[]>;
+  waiting?:Record<string,{format:MailFormat;path:string;size:number}>};
 async function openStore(){
   return new Promise<IDBDatabase>((ok,fail)=>{
     const request=indexedDB.open('workspace-files-v1',1);
@@ -77,11 +78,12 @@ export async function synchronize(folder:string,address:string,password:string,i
   try {
     const state:Journal=await storeValue<Journal|undefined>(db,prefix,'get')??{device:crypto.randomUUID(),known:{},seen:{},cursor:0,validity:null};
     const incomplete=state.incomplete??={};
+    const waiting=state.waiting??={};
     const save=()=>storeValue<void>(db,prefix,'put',state);
     await save();
     let sent=0;
     const applied={updated:0,removed:0,conflict:0};
-    const record=(outcome:Awaited<ReturnType<typeof apply>>)=>{if(outcome)applied[outcome]++;};
+    const record=(outcome:Awaited<ReturnType<typeof apply>>)=>{if(outcome&&outcome!=='deferred')applied[outcome]++;};
     const {ignore,skipped,rules}=await collect(files,state,limit,full,async batch=>{
       await sendBatch(key,batch,async wire=>{
         progress('Отправка пакета');
@@ -118,7 +120,19 @@ export async function synchronize(folder:string,address:string,password:string,i
         }
       }
       progress('Получение пакета');
-      record(await apply(files,state,event,bytes));
+      const outcome=await apply(files,state,event,bytes);
+      const waitingKey=prefix+':waiting:'+event.id;
+      if(outcome==='deferred'){
+        if(!waiting[event.id]){
+          await storeValue(db,waitingKey,'put',item);
+          waiting[event.id]={format,path:event.path,size:event.size};
+          await save();
+        }
+        return;
+      }
+      record(outcome);
+      const wasWaiting=!!waiting[event.id];
+      delete waiting[event.id];
       const stagedKeys:string[]=[];
       for(const format of mailFormats){
         const transfer=transferKey(event.id,format);
@@ -128,6 +142,7 @@ export async function synchronize(folder:string,address:string,password:string,i
       await save();
       await applyDeferredRemovals(files,state,ignore,record,save);
       for(const stagedKey of stagedKeys)await storeValue(db,stagedKey,'delete');
+      if(wasWaiting)await storeValue(db,waitingKey,'delete');
     }
     for(;;){
       progress('Проверка входящих писем');
@@ -145,8 +160,22 @@ export async function synchronize(folder:string,address:string,password:string,i
       state.cursor=next;await save();
     }
     await applyDeferredRemovals(files,state,ignore,record,save);
-    const pending=new Set(Object.keys(incomplete).map(transfer=>transfer.split(':')[0])).size;
+    let appliedFromQueue:boolean;
+    do{
+      appliedFromQueue=false;
+      for(const [id,entry] of Object.entries(waiting)){
+        if(ignore(entry.path)||entry.size>limit)continue;
+        const saved=await storeValue<Item|undefined>(db,prefix+':waiting:'+id,'get');
+        if(!saved)throw Error('missingStagedChange');
+        const packet=(await readMessage(saved,key,entry.format)).find(candidate=>candidate.event.id===id);
+        if(!packet)throw Error('invalidPacket');
+        await receive(saved,packet,entry.format);
+        if(!waiting[id])appliedFromQueue=true;
+      }
+    }while(appliedFromQueue&&Object.keys(waiting).length);
+    const pending=new Set(Object.keys(incomplete).map(transfer=>transfer.split(':')[0]).filter(id=>id&&!waiting[id])).size;
     return {sent,...applied,skipped:excluded,pending,
-      deferred:Object.values(state.deferredRemovals??{}).filter(event=>!ignore(event.path)).length};
+      deferred:Object.values(state.deferredRemovals??{}).filter(event=>!ignore(event.path)).length,
+      waiting:Object.values(waiting).filter(entry=>!ignore(entry.path)&&entry.size<=limit).length};
   }finally{db.close();}
 }

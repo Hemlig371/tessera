@@ -32,22 +32,6 @@ class WorkspaceFolderPlugin : Plugin() {
     }
     override fun handleOnDestroy() { worker.shutdown(); super.handleOnDestroy() }
 
-    @PluginMethod fun apps(call:PluginCall) {
-        val manager=context.packageManager
-        val query=Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val rows=org.json.JSONArray()
-        manager.queryIntentActivities(query,0).distinctBy { it.activityInfo.packageName }
-            .sortedBy { it.loadLabel(manager).toString() }.forEach {
-                if(it.activityInfo.packageName!=context.packageName)rows.put(JSObject()
-                    .put("id",it.activityInfo.packageName).put("label",it.loadLabel(manager).toString()))
-            }
-        call.resolve(JSObject().put("apps",rows))
-    }
-    @PluginMethod fun launch(call:PluginCall) {
-        val intent=context.packageManager.getLaunchIntentForPackage(call.getString("id") ?: "")
-        if(intent==null){call.reject("appUnavailable");return}
-        try{activity.startActivity(intent);call.resolve()}catch(_:Exception){call.reject("appUnavailable")}
-    }
     @PluginMethod fun finish(call:PluginCall){call.resolve();activity.runOnUiThread { activity.finish() }}
 
     private fun folder(uri: Uri): JSObject {

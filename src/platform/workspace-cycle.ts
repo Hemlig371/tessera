@@ -1,4 +1,4 @@
-import {apply,b64,collect,digest,partSize,safePath,un64,type Packet,type State} from '../core/folder-sync';
+import {apply,applyDeferredRemovals,b64,collect,digest,partSize,safePath,un64,type Packet,type State} from '../core/folder-sync';
 import {parseSyncInvitation} from '../core/sync-pairing';
 import {importWorkspaceKey} from '../core/mail-packet';
 import {mailAccount} from '../core/mail-account';
@@ -44,7 +44,9 @@ export async function synchronize(folder:string,address:string,password:string,i
     state.incomplete??={};
     const save=()=>storeValue<void>(db,prefix,'put',state);
     await save();
-    let sent=0,received=0,conflicts=0;
+    let sent=0;
+    const applied={updated:0,removed:0,conflict:0};
+    const record=(outcome:Awaited<ReturnType<typeof apply>>)=>{if(outcome)applied[outcome]++;};
     const {ignore,skipped,rules}=await collect(files,state,limit,full,async(event,bytes)=>{
       const count=Math.max(1,Math.ceil(bytes.length/partSize));
       for(let part=0;part<count;part++){
@@ -89,16 +91,18 @@ export async function synchronize(folder:string,address:string,password:string,i
         const bytes=new Uint8Array(e.size);
         for(const block of parts)bytes.set(un64(block.body),block.part*partSize);
         progress('Получение · '+e.path);
-        if(await apply(files,state,e,bytes))conflicts++;
+        record(await apply(files,state,e,bytes));
         await save();
+        await applyDeferredRemovals(files,state,ignore,record,save);
         for(let n=0;n<p.count;n++)await storeValue(db,stage+n,'delete');
-        received++;
       }
       const next=Number(page.lastFetchedUid);
       if(!Number.isSafeInteger(next)||next<state.cursor)throw Error('invalidCursor');
       if(next===state.cursor)break;
       state.cursor=next;await save();
     }
-    return {sent,received,conflicts,skipped:excluded,pending:Object.keys(state.incomplete).length};
+    await applyDeferredRemovals(files,state,ignore,record,save);
+    return {sent,...applied,skipped:excluded,pending:Object.keys(state.incomplete).length,
+      deferred:Object.values(state.deferredRemovals??{}).filter(event=>!ignore(event.path)).length};
   }finally{db.close();}
 }

@@ -19,10 +19,9 @@ try{
     ready=await new Promise(resolve=>{const s=connect(3993,'127.0.0.1');s.on('connect',()=>{s.destroy();resolve(true)});s.on('error',()=>resolve(false));});
   }
   if(!ready)throw Error('Isolated mail server unavailable');
-  await new Promise((resolve,reject)=>{
-    const proc=spawn('cargo',['test','--manifest-path','src-tauri/Cargo.toml','--locked','native_mail_roundtrip','--','--ignored'],{stdio:'inherit',env:{...process.env,TESSERA_TEST_CA:cert}});
-    proc.on('error',reject);proc.on('exit',code=>code===0?resolve():reject(Error('Native mail test failed')));
-  });
+  const testOptions={stdio:'inherit',env:{...process.env,TESSERA_TEST_CA:cert}};
+  execFileSync('cargo',['test','--manifest-path','src-tauri/Cargo.toml','--locked','native_mail_roundtrip','--','--ignored'],testOptions);
+  execFileSync(process.execPath,['tests/acceptance/sync.mjs'],testOptions);
 }finally{
   if(server&&server.exitCode===null)await new Promise(resolve=>{server.once('exit',resolve);server.kill();});
   await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:200});

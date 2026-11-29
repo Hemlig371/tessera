@@ -3,10 +3,9 @@ import {createRoot} from 'react-dom/client';
 import {b64} from './core/folder-sync';
 import {mailAccount} from './core/mail-account';
 import {parseSyncInvitation} from './core/sync-pairing';
-import {chooseFolder,currentFolder} from './platform/folder-files';
+import {chooseFolder,currentFolder,finishWorkspace} from './platform/folder-files';
 import {syncSecretStore} from './platform/sync-secrets';
 import {synchronize} from './platform/workspace-cycle';
-import {AfterSync,afterSync} from './ui/AfterSync';
 import './ui/workspace.css';
 
 function App(){
@@ -35,8 +34,14 @@ function App(){
       await secure.store('mail-credentials',JSON.stringify({address,password}));await secure.store('group-key',key);
       localStorage.setItem('limit',String(limit));setSettings(false);setShow(false);setStatus('Проверка рабочей папки');
       const result=await synchronize(folder,address,password,key,limit*1024*1024,full,setStatus);
-      setStatus('Отправлено: '+result.sent+' · Получено: '+result.received+' · Пропущено: '+result.skipped+' · Конфликтов: '+result.conflicts+(result.pending?' · Ожидают доставки: '+result.pending:''));
-      if(!result.skipped && !result.conflicts && !result.pending) await afterSync(result.received).catch(()=>setStatus('Обмен завершён. Не удалось запустить приложение.'));
+      const summary=['Почта приняла: '+result.sent,'Обновлено: '+result.updated,'Удалено: '+result.removed,'Конфликтов: '+result.conflict];
+      if(result.skipped)summary.push('Пропущено: '+result.skipped);
+      if(result.pending)summary.push('Не все части получены: '+result.pending);
+      if(result.deferred)summary.push('Отложено удалений: '+result.deferred);
+      setStatus(summary.join(' · '));
+      if(!result.skipped && !result.conflict && !result.pending && !result.deferred && localStorage.getItem('auto-close')==='yes'){
+        await finishWorkspace().catch(()=>setStatus('Обмен завершён. Не удалось закрыть Tessera.'));
+      }
     }catch{setStatus('Обмен не завершён. Проверьте доступ к папке, ключ и настройки почты.');}
     finally{setBusy(false);}
   }
@@ -49,7 +54,8 @@ function App(){
     <div>{!key&&<button onClick={()=>{setKey('tessera-workspace:1:'+b64(crypto.getRandomValues(new Uint8Array(32))));setShow(true);}}>Создать ключ</button>}
     {key&&<button onClick={()=>setShow(!show)}>{show?'Скрыть ключ':'Показать ключ'}</button>}</div>
     <label>Лимит файла, МиБ<input type="number" min="1" max="64" value={limit} onChange={e=>setLimit(Number(e.target.value))}/></label>
-    <AfterSync/><button disabled={!folder||!key||!password||!address} onClick={()=>run(true)}>Отправить полный снимок</button></div>}</section>
+    <label className="toggle"><input type="checkbox" defaultChecked={localStorage.getItem('auto-close')==='yes'} onChange={e=>localStorage.setItem('auto-close',e.target.checked?'yes':'no')}/>Закрыть Tessera после успешного обмена</label>
+    <button disabled={!folder||!key||!password||!address} onClick={()=>run(true)}>Отправить полный снимок</button></div>}</section>
     <button className="sync" disabled={!folder||!key||!password||!address} onClick={()=>run(false)}>Синхронизировать</button>
     </fieldset><p role="status">{status}</p></main>;
 }

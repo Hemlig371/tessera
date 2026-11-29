@@ -28,7 +28,7 @@ fn curl_path()->PathBuf{PathBuf::from("/usr/bin/false")}
 fn curl(a:&Account,scheme:&str,urlpath:&str,extra:&[&str])->Result<String,String>{
     if !matches!(scheme,"smtps"|"imaps"){return Err("mailTransportFailed".into());}
     let mut process=Command::new(curl_path());
-    process.args(["--config","-","--silent","--fail","--tlsv1.2",
+    process.args(["--disable","--config","-","--silent","--fail","--tlsv1.2",
         "--connect-timeout","12","--max-time","30","--max-filesize","4194304",
         "--proto","=smtps,imaps"]);
     #[cfg(test)]

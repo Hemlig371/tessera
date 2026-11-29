@@ -25,10 +25,14 @@ fn root(app:&tauri::AppHandle)->Result<PathBuf,String>{
     if !p.is_dir(){return Err("workspaceUnavailable".into())}
     Ok(p)
 }
+fn internal_name(name:&str)->bool{
+    let name=name.to_ascii_lowercase();
+    name.starts_with(".tessera-recovery-") || name.starts_with(".tessera-stage-")
+}
 fn child(base:&Path,relative:&str)->Result<PathBuf,String>{
     let mut path=base.to_owned();
     for name in relative.split('/') {
-        if name.is_empty() || name=="." || name==".." || name.contains(['\\',':','\0']) {return Err("unsupportedPath".into())}
+        if name.is_empty() || name=="." || name==".." || name.contains(['\\',':','\0']) || internal_name(name) {return Err("unsupportedPath".into())}
         path.push(name);
         match fs::symlink_metadata(&path) {
             Ok(m) if m.file_type().is_symlink()=>return Err("unsupportedPath".into()),
@@ -41,7 +45,14 @@ fn child(base:&Path,relative:&str)->Result<PathBuf,String>{
 }
 fn walk(base:&Path,dir:&Path,out:&mut Vec<Value>)->Result<(),String>{
     for item in fs::read_dir(dir).map_err(failure)?{
+        let item=item.map_err(failure)?;
+        if item.file_name().to_string_lossy().starts_with(".tessera-recovery-") && item.file_type().map_err(failure)?.is_dir(){
+            recover_archive(dir,&item.path())?;
+        }
+    }
+    for item in fs::read_dir(dir).map_err(failure)?{
         let p=item.map_err(failure)?.path();
+        if p.file_name().is_some_and(|name|internal_name(&name.to_string_lossy())){continue}
         let m=fs::symlink_metadata(&p).map_err(failure)?;
         if m.file_type().is_symlink(){return Err("unsupportedPath".into())}
         let relative=p.strip_prefix(base).map_err(failure)?.to_str().ok_or("unsupportedPath")?.replace('\\',"/");
@@ -64,6 +75,61 @@ fn check(p:&Path,expected:Option<&str>)->Result<(),String>{
     let hash=format!("{:x}",Sha256::digest(read(p)?));
     if Some(hash.as_str())!=expected{return Err("workspaceChanged".into())} Ok(())
 }
+fn require_empty_workspace_dir(path:&Path)->Result<(),String>{
+    for entry in fs::read_dir(path).map_err(failure)?{
+        if !internal_name(&entry.map_err(failure)?.file_name().to_string_lossy()){
+            return Err("workspaceChanged".into());
+        }
+    }
+    Ok(())
+}
+fn recover_archive(parent:&Path,archive:&Path)->Result<(),String>{
+    let marker=archive.join("pending");
+    if !marker.try_exists().map_err(failure)?{return Ok(())}
+    let contents=archive.join("contents");
+    if fs::symlink_metadata(&contents).map_err(failure)?.file_type().is_symlink(){
+        return Err("workspaceUnavailable".into());
+    }
+    for entry in fs::read_dir(contents).map_err(failure)?{
+        let entry=entry.map_err(failure)?;
+        let target=parent.join(entry.file_name());
+        match fs::symlink_metadata(&target){
+            Ok(_)=>continue,
+            Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(error)=>return Err(failure(error)),
+        }
+        let kind=entry.file_type().map_err(failure)?;
+        if kind.is_dir(){
+            fs::rename(entry.path(),target).map_err(failure)?;
+        }else if kind.is_file(){
+            fs::hard_link(entry.path(),target).map_err(failure)?;
+            fs::remove_file(entry.path()).map_err(failure)?;
+        }else{
+            return Err("workspaceUnavailable".into());
+        }
+    }
+    fs::remove_file(marker).map_err(failure)
+}
+fn retain_before_change(path:&Path,validate:impl FnOnce(&Path)->Result<(),String>,
+    change:impl FnOnce()->Result<(),String>)->Result<(),String>{
+    let parent=path.parent().ok_or("unsupportedPath")?;
+    let name=path.file_name().ok_or("unsupportedPath")?;
+    let archive=tempfile::Builder::new().prefix(".tessera-recovery-").tempdir_in(parent).map_err(failure)?;
+    let contents=archive.path().join("contents");
+    fs::create_dir(&contents).map_err(failure)?;
+    let marker=archive.path().join("pending");
+    fs::File::create(&marker).map_err(failure)?.sync_all().map_err(failure)?;
+    let archive=archive.keep();
+    let saved=contents.join(name);
+    fs::rename(path,&saved).map_err(failure)?;
+    let outcome=validate(&saved).and_then(|()|change());
+    if outcome.is_ok(){
+        fs::remove_file(marker).map_err(failure)?;
+    }else{
+        recover_archive(parent,&archive)?;
+    }
+    outcome
+}
 #[tauri::command]
 pub async fn workspace_io(app:tauri::AppHandle,op:String,path:String,data:Option<String>,expected:Option<String>)->Result<Value,String>{
     tauri::async_runtime::spawn_blocking(move||{
@@ -74,17 +140,26 @@ pub async fn workspace_io(app:tauri::AppHandle,op:String,path:String,data:Option
         match op.as_str(){
             "read"=>Ok(json!(STANDARD.encode(read(&p)?))),
             "mkdir"=>{fs::create_dir_all(p).map_err(failure)?;Ok(Value::Null)},
-            "rmdir"=>{fs::remove_dir(p).map_err(failure)?;Ok(Value::Null)},
-            "remove"=>{check(&p,expected.as_deref())?;fs::remove_file(p).map_err(failure)?;Ok(Value::Null)},
+            "rmdir"=>{
+                require_empty_workspace_dir(&p)?;
+                retain_before_change(&p,require_empty_workspace_dir,||Ok(()))?;
+                Ok(Value::Null)
+            },
+            "remove"=>{
+                check(&p,expected.as_deref())?;
+                retain_before_change(&p,|saved|check(saved,expected.as_deref()),||Ok(()))?;
+                Ok(Value::Null)
+            },
             "write"=>{
                 let raw=STANDARD.decode(data.ok_or("invalidData")?).map_err(failure)?;
                 if raw.len() as u64>LIMIT{return Err("sizeLimit".into())}
                 let dir=p.parent().ok_or("unsupportedPath")?;
                 fs::create_dir_all(dir).map_err(failure)?;
-                let mut stage=tempfile::NamedTempFile::new_in(dir).map_err(failure)?;
+                let mut stage=tempfile::Builder::new().prefix(".tessera-stage-").tempfile_in(dir).map_err(failure)?;
                 stage.write_all(&raw).map_err(failure)?;stage.as_file().sync_all().map_err(failure)?;
                 check(&p,expected.as_deref())?;
-                if expected.is_none(){stage.persist_noclobber(&p).map_err(failure)?;}else{stage.persist(&p).map_err(failure)?;}
+                let install=||stage.persist_noclobber(&p).map(|_|()).map_err(failure);
+                if expected.is_some(){retain_before_change(&p,|saved|check(saved,expected.as_deref()),install)?;}else{install()?;}
                 Ok(Value::Null)
             },
             _=>Err("invalidOperation".into())
@@ -93,33 +168,57 @@ pub async fn workspace_io(app:tauri::AppHandle,op:String,path:String,data:Option
 }
 
 #[tauri::command]
-pub async fn workspace_app_choose(app:tauri::AppHandle)->Result<Option<String>,String>{
-    let picker=app.dialog().file();
-    #[cfg(windows)]
-    let selected=picker.add_filter("Application",&["exe"]).blocking_pick_file();
-    #[cfg(not(windows))]
-    let selected=picker.add_filter("Application",&["app"]).blocking_pick_file();
-    let Some(selected)=selected else{return Ok(None)};
-    let p=selected.into_path().map_err(failure)?.canonicalize().map_err(failure)?;
-    if !is_app(&p) || p.starts_with(root(&app)?){return Err("invalidApplication".into())}
-    let value=p.to_str().ok_or("unsupportedPath")?.to_owned();
-    fs::write(config(&app)?.with_file_name("launch.path"),value.as_bytes()).map_err(failure)?;
-    Ok(Some(value))
-}
-fn is_app(p:&Path)->bool{
-    let ext=p.extension().and_then(|s|s.to_str()).unwrap_or("");
-    if cfg!(windows){p.is_file() && ext.eq_ignore_ascii_case("exe")}else{p.is_dir() && ext=="app"}
-}
-#[tauri::command]
-pub fn workspace_launch(app:tauri::AppHandle)->Result<(),String>{
-    let path=fs::read_to_string(config(&app)?.with_file_name("launch.path")).map_err(failure)?;
-    let p=fs::canonicalize(path).map_err(failure)?;
-    if !is_app(&p)||p.starts_with(root(&app)?){return Err("invalidApplication".into())}
-    #[cfg(target_os="macos")]
-    std::process::Command::new("/usr/bin/open").arg("-a").arg(p).spawn().map_err(failure)?;
-    #[cfg(windows)]
-    std::process::Command::new(p).spawn().map_err(failure)?;
-    Ok(())
-}
-#[tauri::command]
 pub fn workspace_finish(app:tauri::AppHandle){app.exit(0);}
+
+#[cfg(test)]
+mod recovery_tests{
+    use super::*;
+
+    #[test]
+    fn a_late_editor_write_survives_replacement(){
+        let directory=tempfile::tempdir().unwrap();
+        let file=directory.path().join("fixture.txt");
+        fs::write(&file,b"before").unwrap();
+        let expected=format!("{:x}",Sha256::digest(b"before"));
+        let mut recovery=None;
+        retain_before_change(&file,|saved|{
+            check(saved,Some(&expected))?;
+            fs::write(saved,b"saved by editor").map_err(failure)?;
+            recovery=Some(saved.to_owned());
+            Ok(())
+        },||{
+            fs::write(&file,b"new revision").map_err(failure)
+        }).unwrap();
+        assert_eq!(fs::read(&file).unwrap(),b"new revision");
+        assert_eq!(fs::read(recovery.unwrap()).unwrap(),b"saved by editor");
+    }
+
+    #[test]
+    fn a_nonempty_directory_is_restored_after_a_race(){
+        let directory=tempfile::tempdir().unwrap();
+        let folder=directory.path().join("nested");
+        fs::create_dir(&folder).unwrap();
+        require_empty_workspace_dir(&folder).unwrap();
+        let unchanged=retain_before_change(&folder,|saved|{
+            fs::write(saved.join("added.txt"),b"local only").map_err(failure)?;
+            require_empty_workspace_dir(saved)
+        },||Ok(()));
+        assert_eq!(unchanged,Err("workspaceChanged".to_owned()));
+        assert_eq!(fs::read(folder.join("added.txt")).unwrap(),b"local only");
+    }
+
+    #[test]
+    fn scan_restores_pending_archive_without_listing_recovery_files(){
+        let directory=tempfile::tempdir().unwrap();
+        let root=directory.path().canonicalize().unwrap();
+        let archive=root.join(".tessera-recovery-interrupted");
+        fs::create_dir_all(archive.join("contents")).unwrap();
+        fs::write(archive.join("pending"),[]).unwrap();
+        fs::write(archive.join("contents/fixture.txt"),b"saved").unwrap();
+        let mut listing=Vec::new();
+        walk(&root,&root,&mut listing).unwrap();
+        assert_eq!(listing.len(),1);
+        assert_eq!(listing[0]["path"],"fixture.txt");
+        assert_eq!(fs::read(root.join("fixture.txt")).unwrap(),b"saved");
+    }
+}

@@ -2,8 +2,11 @@ import {resolveFileChange,type FileRevision} from './file-revisions';
 
 export type Entry = {path:string;dir:boolean;size:number;time:number};
 export type Operation = {op:'file'|'remove'|'dir'|'rmdir';id:string;device:string;path:string;base:string|null;hash:string;time:number;size:number};
-type Known = FileRevision & {dir:boolean;deleted:boolean};
-export type State = {device:string; known:Record<string,Known>; seen:Record<string,boolean>; outgoing?:Record<string,Operation>};
+type Known = FileRevision & {dir:boolean;deleted:boolean;origin?:Pick<Operation,'base'|'device'>};
+export type State = {
+  device:string; known:Record<string,Known>; seen:Record<string,boolean>;
+  outgoing?:Record<string,Operation>; deferredRemovals?:Record<string,Operation>;
+};
 export type Files = {
   list():Promise<Entry[]>; read(path:string):Promise<Uint8Array<ArrayBuffer>>;
   write(path:string,data:Uint8Array<ArrayBuffer>,expected:string|null):Promise<void>;
@@ -33,7 +36,8 @@ export function exclusions(text:string) {
   return (path:string)=>rules.some(re=>re.test(path));
 }
 function known(e:Operation):Known {
-  return {id:e.id,hash:e.hash,modifiedMs:e.time,deleted:['remove','rmdir'].includes(e.op),dir:e.op==='dir'||e.op==='rmdir'};
+  return {id:e.id,hash:e.hash,modifiedMs:e.time,deleted:['remove','rmdir'].includes(e.op),dir:e.op==='dir'||e.op==='rmdir',
+    origin:{base:e.base,device:e.device}};
 }
 export function conflictPath(path:string,id:string) {
   const dot=path.lastIndexOf('.'),pos=dot>path.lastIndexOf('/')+1?dot:path.length;
@@ -45,22 +49,32 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
   const rules=listing.some(e=>e.path==='.tesseraignore')?new TextDecoder().decode(await files.read('.tesseraignore')):'';
   const excluded=exclusions(rules);
   const oversized=new Set(listing.filter(row=>!row.dir && row.size>limit).map(row=>row.path));
-  const ignore=(path:string)=>excluded(path)||oversized.has(path);
+  const ignore=(path:string)=>excluded(path)||oversized.has(path)||path.split('/').some(name=>
+    /^\.tessera-(?:recovery-|stage-|[0-9a-f-]{36}\.(?:tmp|bak)$)/i.test(name));
   const present=new Set(listing.map(e=>e.path));
   let skipped=listing.filter(row=>oversized.has(row.path) && !excluded(row.path)).length;
   state.outgoing??={};
   async function publish(path:string,op:Operation['op'],hash:string,time:number,bytes:Uint8Array<ArrayBuffer>) {
     const previous=state.known[path];
     const same=previous && !previous.deleted && previous.hash===hash && previous.dir===(op==='dir') && op!=='remove' && op!=='rmdir';
-    if(same && !full)return;
+    const base=previous?.id??null;
     const pending=state.outgoing![path];
-    const reuse=pending && pending.op===op && pending.hash===hash && pending.base===(previous?.id??null);
-    const event:Operation=reuse?pending:{op,path,hash,time:same?previous.modifiedMs:time,size:bytes.length,device:state.device,
-      id:same?previous.id:crypto.randomUUID(),base:previous?.id??null};
+    const origin=same?previous.origin:undefined;
+    const replay=origin && pending && pending.id===base && pending.base===origin.base && pending.device===origin.device;
+    const retry=pending && pending.op===op && pending.hash===hash && (replay || (pending.id!==base && pending.base===base));
+    if(same && !full && !retry)return;
+    // Multipart assembly requires the same metadata in every message with this ID.
+    const event:Operation=retry?pending:{op,path,hash,time:same?previous.modifiedMs:time,size:bytes.length,
+      id:origin&&base?base:crypto.randomUUID(),base:origin?origin.base:base,device:origin?origin.device:state.device};
     state.outgoing![path]=event;await save();
     await send(event,bytes);
     delete state.outgoing![path];
     state.known[path]=known(event); state.seen[event.id]=true; await save();
+  }
+  // Remove absent descendants before publishing a file that replaces their directory.
+  for(const [path,prev] of Object.entries(state.known).sort(([a],[b])=>b.length-a.length)){
+    if(!prev.deleted && !ignore(path) && !present.has(path))
+      await publish(path,prev.dir?'rmdir':'remove','',Date.now(),new Uint8Array());
   }
   for(const row of listing) {
     if(ignore(row.path))continue;
@@ -69,34 +83,58 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
     if(bytes.length>limit){skipped++;continue;}
     await publish(row.path,row.dir?'dir':'file',row.dir?'':await digest(bytes),row.time,bytes);
   }
-  for(const [path,prev] of Object.entries(state.known).sort(([a],[b])=>b.length-a.length)){
-    if(!prev.deleted && !ignore(path) && !present.has(path))
-      await publish(path,prev.dir?'rmdir':'remove','',Date.now(),new Uint8Array());
-  }
   return {ignore,skipped,rules};
 }
 export async function apply(files:Files,state:State,e:Operation,bytes:Uint8Array<ArrayBuffer>){
   if(!safePath(e.path))throw Error('unsupportedPath');
   if(state.seen[e.id])return;
-  let conflict=false;
+  let result:'updated'|'removed'|'conflict'|undefined;
   const prev=state.known[e.path];
-  if(e.op==='dir'){await files.mkdir(e.path);state.known[e.path]=known(e);}
+  function deferRemoval(){
+    state.deferredRemovals??={};
+    state.deferredRemovals[e.id]=e;
+  }
+  if((e.op==='remove'||e.op==='rmdir') && e.base && prev?.id!==e.base && !state.seen[e.base]){
+    deferRemoval();
+    return;
+  }
+  if(e.op==='dir'){
+    if(prev && !prev.dir && !prev.deleted && prev.id===e.base){
+      const current=(await files.list()).find(entry=>entry.path===e.path);
+      if(current && !current.dir){
+        await files.remove(e.path,prev.hash);
+        result='removed';
+      }
+    }
+    await files.mkdir(e.path);
+    state.known[e.path]=known(e);
+  }
   else if(e.op==='rmdir'){
     if(prev?.dir && prev.id===e.base){
       const entries=await files.list();
-      if(!entries.some(x=>x.path.startsWith(e.path+'/'))){
-        if(entries.some(x=>x.path===e.path))await files.rmdir(e.path);
-        state.known[e.path]=known(e);
+      if(entries.some(x=>x.path.startsWith(e.path+'/'))){
+        deferRemoval();
+        return;
       }
+      if(entries.some(x=>x.path===e.path && x.dir))await files.rmdir(e.path);
+      state.known[e.path]=known(e);
     }
   }else if(e.op==='remove'){
-    if(prev && !prev.deleted && prev.id===e.base){if((await files.list()).some(x=>x.path===e.path))await files.remove(e.path,prev.hash);state.known[e.path]=known(e);}
+    if(prev && !prev.dir && !prev.deleted && prev.id===e.base){
+      if((await files.list()).some(x=>x.path===e.path && !x.dir)){
+        await files.remove(e.path,prev.hash);
+        result='removed';
+      }
+      state.known[e.path]=known(e);
+    }
   }else{
     if(await digest(bytes)!==e.hash || bytes.length!==e.size)throw Error('invalidFile');
+    const fromDirectory=prev?.dir && !prev.deleted && prev.id===e.base;
     const local=prev && !prev.deleted?prev:null;
-    const action=resolveFileChange(local,{kind:'write',base:e.base,revision:known(e)},false,!!prev?.deleted);
+    const concurrentWithDeletion=!!prev?.deleted && prev.id!==e.base;
+    const action=resolveFileChange(local,{kind:'write',base:e.base,revision:known(e)},false,concurrentWithDeletion);
     if(action==='keep-local-copy' || action==='keep-incoming-copy'){
-      conflict=true;
+      result='conflict';
       const displaced=action==='keep-local-copy'?local!:known(e);
       const copy=conflictPath(e.path,displaced.id);
       const content=action==='keep-local-copy'?await files.read(e.path):bytes;
@@ -104,17 +142,32 @@ export async function apply(files:Files,state:State,e:Operation,bytes:Uint8Array
       const existing=(await files.list()).find(x=>x.path===copy);
       if(!existing)await files.write(copy,content,null);
       else if(await digest(await files.read(copy))!==displaced.hash)throw Error('conflictNameOccupied');
-      state.known[copy]={...displaced,dir:false,deleted:false};
+      state.known[copy]={id:displaced.id,hash:displaced.hash,modifiedMs:displaced.modifiedMs,dir:false,deleted:false};
     }
     if(action==='apply'||action==='keep-local-copy'){
       if(local?.hash!==e.hash){
         const present=(await files.list()).find(x=>x.path===e.path);
         const actual=present && !present.dir?await digest(await files.read(e.path)):null;
-        if(actual!==e.hash)await files.write(e.path,bytes,local?.hash??null);
+        if(actual!==e.hash){
+          if(fromDirectory && present?.dir)await files.rmdir(e.path);
+          await files.write(e.path,bytes,fromDirectory?null:local?.hash??null);
+          result??='updated';
+        }
       }
       state.known[e.path]=known(e);
     }
   }
   state.seen[e.id]=true;
-  return conflict;
+  if(state.deferredRemovals)delete state.deferredRemovals[e.id];
+  return result;
+}
+
+export async function applyDeferredRemovals(files:Files,state:State,ignore:(path:string)=>boolean,record:(outcome:Awaited<ReturnType<typeof apply>>)=>void,
+  save:()=>Promise<void>){
+  const pending=Object.values(state.deferredRemovals??{}).sort((a,b)=>b.path.length-a.path.length);
+  for(const event of pending){
+    if(ignore(event.path))continue;
+    record(await apply(files,state,event,new Uint8Array()));
+    if(state.seen[event.id])await save();
+  }
 }

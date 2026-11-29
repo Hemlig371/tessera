@@ -14,6 +14,10 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
     private val root = D.buildDocumentUriUsingTree(tree,D.getTreeDocumentId(tree))
     private val log = context.getSharedPreferences("workspace-replacement",Context.MODE_PRIVATE)
     private val directory = D.Document.MIME_TYPE_DIR
+    private val legacyTemporaryName = Regex("\\.tessera-[0-9a-f-]{36}\\.(tmp|bak)",RegexOption.IGNORE_CASE)
+    private fun internalName(name:String)=name.startsWith(".tessera-recovery-",ignoreCase=true) ||
+        name.startsWith(".tessera-stage-",ignoreCase=true) || legacyTemporaryName.matches(name)
+    private fun containsUserEntries(uri:Uri)=children(uri).any { !internalName(it.name) }
     private data class Entry(val uri:Uri,val name:String,val dir:Boolean,val size:Long,val time:Long)
     private fun children(parent:Uri):List<Entry> {
         val rows=mutableListOf<Entry>()
@@ -28,13 +32,13 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
     private fun create(parent:Uri,name:String,type:String):Uri {
         val uri=requireNotNull(D.createDocument(resolver,parent,type,name))
         if(children(parent).none { it.name==name && it.uri==uri }) {
-            D.deleteDocument(resolver,uri)
+            if(type!=directory)D.deleteDocument(resolver,uri)
             error("nameCollision")
         }
         return uri
     }
     private fun parts(path:String):List<String> = path.split('/').onEach {
-        require(it.isNotEmpty() && it!="." && it!=".." && !it.contains('\\') && !it.contains('\u0000'))
+        require(it.isNotEmpty() && it!="." && it!=".." && !it.contains('\\') && !it.contains('\u0000') && !internalName(it))
     }
     private fun descend(names:List<String>,allowCreate:Boolean):Uri {
         var dir=root
@@ -53,6 +57,14 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
         output.toByteArray()
     }
     private fun hash(uri:Uri)=MessageDigest.getInstance("SHA-256").digest(bytes(uri)).joinToString("") { "%02x".format(it) }
+    private fun rename(parent:Uri,source:Uri,name:String):Uri {
+        val renamed=requireNotNull(D.renameDocument(resolver,source,name))
+        check(children(parent).any { it.name==name && it.uri==renamed })
+        return renamed
+    }
+    private fun clearTransaction() {
+        check(log.edit().remove(tree.toString()).commit())
+    }
     private fun recover() {
         val json=log.getString(tree.toString(),null) ?:return
         val tx=JSONObject(json)
@@ -60,13 +72,11 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
         val rows=children(parent)
         val old=rows.singleOrNull { it.name==tx.getString("backup") }
         val target=rows.singleOrNull { it.name==tx.getString("name") }
-        if(old!=null) {
-            if(target==null) requireNotNull(D.renameDocument(resolver,old.uri,tx.getString("name")))
-            else if(hash(target.uri)==tx.getString("hash")) check(D.deleteDocument(resolver,old.uri))
-            else error("recoveryNeedsReview")
-        }
-        rows.singleOrNull { it.name==tx.getString("temp") }?.let {check(D.deleteDocument(resolver,it.uri))}
-        check(log.edit().remove(tree.toString()).commit())
+        if(old!=null && target==null)rename(parent,old.uri,tx.getString("name"))
+        // A concurrent editor can still write through an open handle to the old file.
+        // Leave that file intact if something already occupies the destination.
+        rows.singleOrNull { !it.dir && it.name==tx.optString("temp") }?.let {check(D.deleteDocument(resolver,it.uri))}
+        clearTransaction()
     }
     fun run(op:String,path:String,data:String?,expected:String?):Any? {
         recover()
@@ -74,6 +84,7 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
             val out=JSONArray()
             fun visit(dir:Uri,prefix:String) {
                 for(e in children(dir)) {
+                    if(internalName(e.name))continue
                     val p=prefix+e.name
                     out.put(JSONObject().put("path",p).put("dir",e.dir).put("size",e.size).put("time",e.time))
                     if(e.dir)visit(e.uri,"$p/")
@@ -88,20 +99,26 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
         val parent=descend(names.dropLast(1),op=="write")
         val old=children(parent).singleOrNull { it.name==name }
         if(op=="read")return Base64.encodeToString(bytes(requireNotNull(old).uri),Base64.NO_WRAP)
-        if(op=="rmdir"){
+        val suffix=UUID.randomUUID().toString()
+        val backup=".tessera-recovery-$suffix-${name.take(32)}"
+        if(op=="remove" || op=="rmdir"){
             val entry=requireNotNull(old)
-            check(entry.dir && children(entry.uri).isEmpty())
-            check(D.deleteDocument(resolver,entry.uri))
+            if(op=="rmdir")check(entry.dir && !containsUserEntries(entry.uri))
+            else check(!entry.dir && hash(entry.uri)==expected)
+            val tx=JSONObject().put("parent",parent.toString()).put("name",name).put("backup",backup)
+            check(log.edit().putString(tree.toString(),tx.toString()).commit())
+            try {
+                val saved=rename(parent,entry.uri,backup)
+                if(entry.dir)check(!containsUserEntries(saved))else check(hash(saved)==expected)
+                clearTransaction()
+            } finally { recover() }
             return null
         }
         check(old?.let {hash(it.uri)}==expected)
-        if(op=="remove"){check(D.deleteDocument(resolver,requireNotNull(old).uri));return null}
         require(op=="write")
         val raw=Base64.decode(requireNotNull(data),Base64.DEFAULT)
         check(raw.size<=64*1024*1024)
-        val suffix=UUID.randomUUID().toString()
-        val temp=".tessera-$suffix.tmp"
-        val backup=".tessera-$suffix.bak"
+        val temp=".tessera-stage-$suffix.tmp"
         val digest=MessageDigest.getInstance("SHA-256").digest(raw).joinToString("") { "%02x".format(it) }
         val tx=JSONObject().put("parent",parent.toString()).put("name",name).put("temp",temp).put("backup",backup).put("hash",digest)
         check(log.edit().putString(tree.toString(),tx.toString()).commit())
@@ -113,8 +130,11 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
             check(hash(staged)==digest)
             val current=children(parent).singleOrNull { it.name==name }
             check(current?.let {hash(it.uri)}==expected)
-            if(current!=null)requireNotNull(D.renameDocument(resolver,current.uri,backup))
-            requireNotNull(D.renameDocument(resolver,staged,name))
+            if(current!=null){
+                val saved=rename(parent,current.uri,backup)
+                check(hash(saved)==expected)
+            }
+            rename(parent,staged,name)
             check(children(parent).any { it.name==name && hash(it.uri)==digest })
         } finally { recover() }
         return null

@@ -70,7 +70,9 @@ async function device(name){
 async function sync(d){
   await d.page.getByRole('button',{name:'Синхронизировать',exact:true}).click();
   await d.page.waitForFunction(()=>!document.querySelector('fieldset').disabled);
-  assert.match(await d.page.getByRole('status').innerText(),/Отправлено:/);
+  const status=await d.page.getByRole('status').innerText();
+  assert.match(status,/Почта приняла:/);
+  return status;
 }
 try{
   const left=await device('pc'),right=await device('phone');
@@ -84,6 +86,7 @@ try{
   await mkdir(join(left.dir,'empty'));
   await writeFile(join(left.dir,'.tesseraignore'),'*.tmp');
   await writeFile(join(left.dir,'skip.tmp'),'ignored');
+  await writeFile(join(left.dir,'.tessera-recovery-fixture'),'local recovery only');
   await sync(left);
   const wire=JSON.stringify(messages);
   for(const secret of ['private acceptance note','note.md','budget.csv',key])assert.ok(!wire.includes(secret));
@@ -94,17 +97,58 @@ try{
   assert.equal(await readFile(join(right.dir,'budget.csv'),'utf8'),'name,amount\na,7');
   assert.ok((await stat(join(right.dir,'empty'))).isDirectory());
   assert.ok(!(await readdir(right.dir)).includes('skip.tmp'));
+  assert.ok(!(await readdir(right.dir)).includes('.tessera-recovery-fixture'));
   await writeFile(join(right.dir,'note.md'),'from phone');
-  await sync(right);await sync(left);
+  await sync(right);
+  assert.match(await sync(left),/Обновлено: 1 · Удалено: 0 · Конфликтов: 0/);
   assert.equal(await readFile(join(left.dir,'note.md'),'utf8'),'from phone');
   await writeFile(join(left.dir,'note.md'),'pc offline');await writeFile(join(right.dir,'note.md'),'phone offline');
-  await sync(left);await sync(right);await sync(left);
+  await sync(left);await sync(right);
+  assert.match(await sync(left),/Конфликтов: 1/);
   for(const d of [left,right]){
     const notes=(await readdir(d.dir)).filter(p=>p.endsWith('.md'));
     assert.deepEqual((await Promise.all(notes.map(p=>readFile(join(d.dir,p),'utf8')))).sort(),['pc offline','phone offline']);
   }
-  await rmdir(join(right.dir,'empty'));await unlink(join(right.dir,'budget.csv'));await sync(right);await sync(left);
+  await rmdir(join(right.dir,'empty'));await unlink(join(right.dir,'budget.csv'));await sync(right);
+  assert.match(await sync(left),/Удалено: 1 · Конфликтов: 0/);
   assert.ok(!(await readdir(left.dir)).includes('budget.csv'));
   assert.ok(!(await readdir(left.dir)).includes('empty'));
-  console.log('Two independent UI profiles passed snapshot, partial delivery, external edits, conflict, ignore and deletion.');
+
+  const changing=join(left.dir,'changing');
+  await writeFile(changing,'first file');
+  await sync(left);await sync(right);
+  await unlink(changing);
+  await mkdir(changing);
+  await writeFile(join(changing,'child.txt'),'nested file');
+  await sync(left);await sync(right);
+  assert.equal(await readFile(join(right.dir,'changing','child.txt'),'utf8'),'nested file');
+  await rm(changing,{recursive:true});
+  await writeFile(changing,'second file');
+  await sync(left);await sync(right);
+  assert.equal(await readFile(join(right.dir,'changing'),'utf8'),'second file');
+
+  if(!tls){
+    const reordered=join(left.dir,'reordered.txt');
+    const first=messages.length;
+    await writeFile(reordered,'obsolete bytes');
+    await sync(left);
+    await unlink(reordered);
+    await sync(left);
+    const [initial,removal]=messages.slice(first);
+    assert.equal(messages.length,first+2);
+    messages[first]={...removal,uid:initial.uid};
+    messages[first+1]={...initial,uid:removal.uid};
+    cutoff=initial.uid;
+    assert.match(await sync(right),/Отложено удалений: 1/);
+    assert.ok(!(await readdir(right.dir)).includes('reordered.txt'));
+    cutoff=Infinity;
+    const outcome=await sync(right);
+    assert.match(outcome,/Удалено: 1/);
+    assert.doesNotMatch(outcome,/Отложено удалений/);
+    assert.ok(!(await readdir(right.dir)).includes('reordered.txt'));
+    await writeFile(reordered,'recreated bytes');
+    await sync(left);await sync(right);
+    assert.equal(await readFile(join(right.dir,'reordered.txt'),'utf8'),'recreated bytes');
+  }
+  console.log('Two isolated UI profiles passed snapshot, partial delivery, external edits, conflicts, exclusions, deletions and type changes.');
 }finally{await browser.close();server.close();await rm(temp,{recursive:true,force:true});}

@@ -14,6 +14,9 @@ pub async fn workspace_report_sync(app:tauri::AppHandle, message:String) -> Resu
     if message.len()>1024 || message.chars().any(char::is_control){
         return Err("invalidSyncReport".into());
     }
+    if workspace_quiet_launch(){
+        eprintln!("{message}");
+    }
     let identifier=app.config().identifier.clone();
     let displayed=tauri::async_runtime::spawn_blocking(move||notify(&identifier,&message))
         .await.map_err(|_|"notificationUnavailable")?;

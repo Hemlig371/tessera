@@ -26,6 +26,8 @@ const address='installed@mail.ru', password='isolated-ci-password';
 const targets=[];
 const sockets=new Set();
 let server,app,proxy;
+const tunnelCounts={smtp:0,imap:0};
+let appStatus='';
 const destinations=new Map([['smtp.mail.ru:465',3465],['imap.mail.ru:993',3993]]);
 async function waitFor(predicate,label){
   for(let attempt=0;attempt<90;attempt++){
@@ -45,8 +47,11 @@ try{
     '-keystore',store,'-storepass','changeit','-validity','2'],{stdio:'ignore'});
   execFileSync('keytool',['-exportcert','-rfc','-keystore',store,'-alias','server','-storepass','changeit','-file',cert],{stdio:'ignore'});
   if(windows){
+    const windowsCert=join(dir,'cert.cer');
+    await writeFile(windowsCert,new X509Certificate(await readFile(cert)).raw);
+    ps('-Command',"$ErrorActionPreference='Stop'; Import-Certificate -FilePath '"+
+      windowsCert.replaceAll("'","''")+"' -CertStoreLocation 'Cert:\\CurrentUser\\Root' | Out-Null");
     thumbprint=new X509Certificate(await readFile(cert)).fingerprint.replaceAll(':','');
-    ps('-Command',"Import-Certificate -FilePath '"+cert.replaceAll("'","''")+"' -CertStoreLocation Cert:\\CurrentUser\\Root | Out-Null");
   }
   const download=await fetch('https://repo.maven.apache.org/maven2/com/icegreen/greenmail-standalone/2.1.15/greenmail-standalone-2.1.15.jar');
   assert.ok(download.ok);
@@ -75,6 +80,7 @@ try{
       const target=/^CONNECT ([^ ]+) HTTP\/1\.[01]\r\n/.exec(request.toString('ascii'))?.[1];
       const port=destinations.get(target);
       if(!port){socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');return;}
+      tunnelCounts[port===3465?'smtp':'imap']++;
       const upstream=connect(port,'127.0.0.1',()=>{
         socket.write('HTTP/1.1 200 Connection established\r\n\r\n');
         upstream.write(request.subarray(end+4));
@@ -103,18 +109,28 @@ try{
   const data=randomBytes(614400);
   await writeFile(join(left,'fixture.bin'),data);
   await writeFile(config,toNamespacedPath(await realpath(left)));
-  app=spawn(binary,['--sync'],{env,stdio:'ignore'});
+  function launch(){
+    appStatus='';
+    const child=spawn(binary,['--sync'],{env,stdio:['ignore','ignore','pipe']});
+    child.stderr.on('data',chunk=>{appStatus=(appStatus+chunk.toString('utf8')).slice(-1024);});
+    return child;
+  }
+  app=launch();
   const mail=()=>execFileSync(curlPath,['--disable','--noproxy','*','--silent','--fail','--max-time','4',
     '--cacert',cert,'--user',address+':'+password,'--request','UID SEARCH HEADER X-Tessera-Wire 2','imaps://localhost:3993/INBOX'],{encoding:'utf8'});
   await waitFor(()=>/\* SEARCH \d/.test(mail()),'Packaged desktop app did not deliver mail');
   await stop(app);
   await writeFile(config,toNamespacedPath(await realpath(right)));
-  app=spawn(binary,['--sync'],{env,stdio:'ignore'});
+  app=launch();
   await waitFor(async()=>{
     const actual=await readFile(join(right,'fixture.bin')).catch(error=>{if(error.code==='ENOENT')return null;throw error;});
     return actual?.equals(data);
   },'Packaged desktop app did not restore the exact file');
   console.log('Packaged desktop app passed a binary round trip through isolated SMTPS and IMAPS.');
+}catch(error){
+  const status=appStatus.split(/\r?\n/).find(line=>/^(Почта приняла:|Обмен не завершён|Сначала настройте|Не удалось)/.test(line));
+  console.error('Installed-app diagnosis', {tunnelCounts,exitCode:app?.exitCode,status});
+  throw error;
 }finally{
   await stop(app);
   for(const socket of sockets)socket.destroy();

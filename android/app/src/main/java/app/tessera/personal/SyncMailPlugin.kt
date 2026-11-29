@@ -15,6 +15,9 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import kotlin.concurrent.thread
 
+private const val MAX_OUTBOUND_MAIL=5*1024*1024
+private const val MAX_INBOUND_MAIL=6*1024*1024
+
 /** SMTP/IMAP over system-trusted implicit TLS. Only opaque encrypted bytes enter mail bodies.
  * Never deletes mail. Credentials are used only for the active connection and never logged.
  */
@@ -51,7 +54,7 @@ class SyncMailPlugin : Plugin() {
             return out.toString("UTF-8")
         }
         fun literal(size:Int):ByteArray {
-            if(size<0 || size>4*1024*1024) throw IllegalStateException("mailLimit")
+            if(size<0 || size>MAX_INBOUND_MAIL) throw IllegalStateException("mailLimit")
             val bytes=ByteArray(size)
             var offset=0
             while(offset<size) {
@@ -80,15 +83,25 @@ class SyncMailPlugin : Plugin() {
     }
     private fun smtpResponse(channel:Channel,code:Int):String {
         val first=channel.line()
-        if(first.length<3 || first.substring(0,3).toIntOrNull()!=code) throw IllegalStateException("mailRejected")
+        val actual=first.take(3).toIntOrNull() ?:throw IllegalStateException("mailRejected")
         val text=StringBuilder(first)
         var current=first
         var count=0
         while(current.length>3 && current[3]=='-') {
             if(++count>64) throw IllegalStateException("mailLimit")
             current=channel.line()
-            if(current.length<3 || current.substring(0,3).toIntOrNull()!=code) throw IllegalStateException("mailRejected")
+            if(current.take(3).toIntOrNull()!=actual) throw IllegalStateException("mailRejected")
             text.append('\n').append(current)
+        }
+        if(actual!=code){
+            val status=text.lineSequence().map { it.drop(4).trimStart().substringBefore(' ') }.toSet()
+            val failure=when{
+                "4.2.2" in status || "5.2.2" in status -> "mailboxFull"
+                "5.3.4" in status -> "mailSizeRejected"
+                actual==452 || actual==552 -> "mailStorageOrSizeRejected"
+                else -> "mailTransportFailed"
+            }
+            throw IllegalStateException(failure)
         }
         return text.toString()
     }
@@ -111,7 +124,10 @@ class SyncMailPlugin : Plugin() {
     private fun launch(call:PluginCall,block:()->JSObject) {
         thread(name="tessera-sync-mail") {
             try { call.resolve(block()) }
-            catch (_:Exception) { call.reject("mailTransportFailed") }
+            catch (error:Exception) {
+                val known=setOf("mailboxFull","mailSizeRejected","mailStorageOrSizeRejected")
+                call.reject(error.message?.takeIf { it in known } ?: "mailTransportFailed")
+            }
         }
     }
     @PluginMethod fun send(call:PluginCall) {
@@ -120,7 +136,7 @@ class SyncMailPlugin : Plugin() {
             val address=call.getString("address") ?: throw IllegalArgumentException()
             if(!address.matches(Regex("[A-Za-z0-9.!#\$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]{1,253}"))) throw IllegalArgumentException()
             val payload=call.getString("payload") ?: throw IllegalArgumentException()
-            if(payload.length>3*1024*1024 || !payload.matches(Regex("[A-Za-z0-9+/=]+"))) throw IllegalArgumentException()
+            if(payload.length>MAX_OUTBOUND_MAIL || !payload.matches(Regex("[A-Za-z0-9+/=]+"))) throw IllegalArgumentException()
             val kind=call.getString("kind") ?: throw IllegalArgumentException()
             val source=call.getString("source") ?: throw IllegalArgumentException()
             val id=call.getString("id") ?: throw IllegalArgumentException()
@@ -128,20 +144,27 @@ class SyncMailPlugin : Plugin() {
             if(kind !in setOf("packet","receipt","chunk") ||
                 !source.matches(Regex("[0-9a-f-]{36}")) || !id.matches(Regex("[0-9a-f-]{36}")) ||
                 offset < -1) throw IllegalArgumentException()
+            val headers="From: <$address>\r\nTo: <$address>\r\nSubject: Sync data\r\n"+
+                "MIME-Version: 1.0\r\nContent-Type: application/octet-stream\r\n"+
+                "Content-Transfer-Encoding: base64\r\nX-Tessera-Wire: 2\r\n"+
+                "X-Tessera-Kind: $kind\r\nX-Tessera-Source: $source\r\n"+
+                "X-Tessera-Id: $id\r\nX-Tessera-Offset: $offset\r\n\r\n"
+            val mimeSize=headers.length+payload.length+2*((payload.length+75)/76)
+            if(mimeSize>MAX_OUTBOUND_MAIL)throw IllegalStateException("mailSizeRejected")
             connect(a).use { ch ->
                 smtpResponse(ch,220)
-                ch.send("EHLO tessera.local\r\n");smtpResponse(ch,250)
+                ch.send("EHLO tessera.local\r\n")
+                val hello=smtpResponse(ch,250)
+                val size=Regex("(?im)^250[- ]SIZE(?:[ \\t]+(\\d+))?[ \\t]*$").find(hello)
+                val maximum=size?.groupValues?.get(1)?.toLongOrNull()
+                if(maximum!=null && maximum>0 && mimeSize.toLong()>maximum)throw IllegalStateException("mailSizeRejected")
                 ch.send("AUTH PLAIN "+Base64.encodeToString(
                     ("\u0000"+a.user+"\u0000"+a.password).toByteArray(Charsets.UTF_8),Base64.NO_WRAP)+"\r\n")
                 smtpResponse(ch,235)
-                ch.send("MAIL FROM:<$address>\r\n");smtpResponse(ch,250)
+                val declaredSize=if(size!=null)" SIZE=$mimeSize" else ""
+                ch.send("MAIL FROM:<$address>$declaredSize\r\n");smtpResponse(ch,250)
                 ch.send("RCPT TO:<$address>\r\n");smtpResponse(ch,250)
                 ch.send("DATA\r\n");smtpResponse(ch,354)
-                val headers="From: <$address>\r\nTo: <$address>\r\nSubject: Sync data\r\n"+
-                    "MIME-Version: 1.0\r\nContent-Type: application/octet-stream\r\n"+
-                    "Content-Transfer-Encoding: base64\r\nX-Tessera-Wire: 2\r\n"+
-                    "X-Tessera-Kind: $kind\r\nX-Tessera-Source: $source\r\n"+
-                    "X-Tessera-Id: $id\r\nX-Tessera-Offset: $offset\r\n\r\n"
                 ch.send(headers,flush=false)
                 for(i in payload.indices step 76) ch.send(payload.substring(i,minOf(payload.length,i+76))+"\r\n",flush=false)
                 ch.send(".\r\n");smtpResponse(ch,250)
@@ -215,7 +238,7 @@ class SyncMailPlugin : Plugin() {
                                     val offset=field("X-Tessera-Offset")?.toIntOrNull()
                                     val data=mime.substring(split+4).replace(Regex("\\s"),"")
                                     if(kind in setOf("packet","receipt","chunk") && source!=null && id!=null &&
-                                        offset!=null && data.length<=3*1024*1024 &&
+                                        offset!=null && data.length<=MAX_OUTBOUND_MAIL &&
                                         data.matches(Regex("[A-Za-z0-9+/=]+"))) {
                                         val row=JSObject().put("uid",uid).put("kind",kind)
                                             .put("source",source).put("id",id).put("offset",offset).put("payload",data)

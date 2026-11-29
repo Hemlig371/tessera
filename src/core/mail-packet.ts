@@ -1,10 +1,11 @@
 // Only ciphertext and a protocol prefix leave this module for the mail transport.
 const encoder = new TextEncoder();
-const batchMagic = encoder.encode('TESSERA3');
-const legacyMagic = encoder.encode('TESSERA2');
 const ivSize = 12;
-const legacyPacketLimit = 512 * 1024;
-export const packetLimit = 4 * 1024 * 1024;
+export const mailFormats = [2,3,4] as const;
+export type MailFormat = typeof mailFormats[number];
+export const currentMailFormat = 4;
+const limits = {2:512*1024,3:4*1024*1024,4:7*1024*1024};
+export const packetLimit = limits[currentMailFormat];
 
 export async function importWorkspaceKey(raw: Uint8Array<ArrayBuffer>) {
   if (raw.length !== 32) throw new Error('Invalid workspace key');
@@ -12,6 +13,7 @@ export async function importWorkspaceKey(raw: Uint8Array<ArrayBuffer>) {
 }
 
 export async function sealPacket(key: CryptoKey, bytes: Uint8Array<ArrayBuffer>) {
+  const magic = encoder.encode('TESSERA'+currentMailFormat);
   if (bytes.length > packetLimit) throw new Error('Packet too large');
   const compressed = await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
   const useGzip = compressed.byteLength < bytes.length;
@@ -19,17 +21,17 @@ export async function sealPacket(key: CryptoKey, bytes: Uint8Array<ArrayBuffer>)
   payload[0] = Number(useGzip);
   payload.set(useGzip ? new Uint8Array(compressed) : bytes, 1);
   const iv = crypto.getRandomValues(new Uint8Array(ivSize));
-  const ciphertext = await crypto.subtle.encrypt({name:'AES-GCM', iv, additionalData:batchMagic}, key, payload);
-  const wire = new Uint8Array(batchMagic.length + ivSize + ciphertext.byteLength);
-  wire.set(batchMagic);
-  wire.set(iv, batchMagic.length);
-  wire.set(new Uint8Array(ciphertext), batchMagic.length + ivSize);
+  const ciphertext = await crypto.subtle.encrypt({name:'AES-GCM', iv, additionalData:magic}, key, payload);
+  const wire = new Uint8Array(magic.length + ivSize + ciphertext.byteLength);
+  wire.set(magic);
+  wire.set(iv, magic.length);
+  wire.set(new Uint8Array(ciphertext), magic.length + ivSize);
   return wire;
 }
 
-export async function openPacket(key: CryptoKey, wire: Uint8Array<ArrayBuffer>, legacy=false): Promise<Uint8Array<ArrayBuffer>> {
-  const limit = legacy ? legacyPacketLimit : packetLimit;
-  const magic = legacy ? legacyMagic : batchMagic;
+export async function openPacket(key: CryptoKey, wire: Uint8Array<ArrayBuffer>, format:MailFormat=currentMailFormat): Promise<Uint8Array<ArrayBuffer>> {
+  const limit = limits[format];
+  const magic = encoder.encode('TESSERA'+format);
   const start = magic.length + ivSize;
   if (wire.length < start + 17 || wire.length > start + limit + 17 ||
       !magic.every((byte, i) => wire[i] === byte)) throw new Error('Invalid packet');

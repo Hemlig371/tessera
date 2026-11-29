@@ -15,8 +15,7 @@ export type Files = {
 };
 export type Packet = {event:Operation;part:number;count:number;body:string};
 export type Transfer = {event:Operation;bytes:Uint8Array<ArrayBuffer>};
-export const legacyPartSize=240*1024;
-const batchBudget=2*1024*1024;
+const batchBudget=3584*1024;
 export function b64(bytes:Uint8Array) {
   let text='';
   for(let i=0;i<bytes.length;i+=8192) text+=String.fromCharCode(...bytes.subarray(i,i+8192));
@@ -46,8 +45,7 @@ export function conflictPath(path:string,id:string) {
   const dot=path.lastIndexOf('.'),pos=dot>path.lastIndexOf('/')+1?dot:path.length;
   return path.slice(0,pos)+' (conflict '+id+')'+path.slice(pos);
 }
-export async function collect(files:Files,state:State,limit:number,full:boolean,
-  send:(batch:readonly Transfer[])=>Promise<void>,save:()=>Promise<void>) {
+async function scan(files:Files,limit:number){
   const listing=await files.list();
   const rules=listing.some(e=>e.path==='.tesseraignore')?new TextDecoder().decode(await files.read('.tesseraignore')):'';
   const excluded=exclusions(rules);
@@ -55,7 +53,29 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
   const ignore=(path:string)=>excluded(path)||oversized.has(path)||path.split('/').some(name=>
     /^\.tessera-(?:recovery-|stage-|[0-9a-f-]{36}\.(?:tmp|bak)$)/i.test(name));
   const present=new Set(listing.map(e=>e.path));
-  let skipped=listing.filter(row=>oversized.has(row.path) && !excluded(row.path)).length;
+  const skipped=listing.filter(row=>oversized.has(row.path) && !excluded(row.path)).length;
+  return {listing,rules,ignore,present,skipped};
+}
+export async function hasLocalChanges(files:Files,state:Pick<State,'known'|'outgoing'>,limit:number,signal?:AbortSignal){
+  const {listing,ignore,present}=await scan(files,limit);
+  for(const [path,revision] of Object.entries(state.known)){
+    if(!revision.deleted&&!ignore(path)&&!present.has(path))return true;
+  }
+  for(const row of listing){
+    signal?.throwIfAborted();
+    if(ignore(row.path)||!safePath(row.path))continue;
+    const revision=state.known[row.path];
+    if(!revision||revision.deleted||revision.dir!==row.dir||state.outgoing?.[row.path])return true;
+    if(row.dir)continue;
+    const bytes=await files.read(row.path);
+    if(bytes.length<=limit&&await digest(bytes)!==revision.hash)return true;
+  }
+  return false;
+}
+export async function collect(files:Files,state:State,limit:number,full:boolean,
+  send:(batch:readonly Transfer[])=>Promise<void>,save:()=>Promise<void>) {
+  const {listing,rules,ignore,present,skipped:oversized}=await scan(files,limit);
+  let skipped=oversized;
   const outgoing=state.outgoing??={};
   const batch:Transfer[]=[];
   const encoder=new TextEncoder();

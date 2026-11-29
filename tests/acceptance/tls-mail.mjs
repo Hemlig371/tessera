@@ -2,7 +2,7 @@ import {execFileSync} from 'node:child_process';
 import {writeFile,unlink} from 'node:fs/promises';
 import {join} from 'node:path';
 export function tlsMail(dir,certificate) {
-  const run=(url,...args)=>execFileSync('curl',['--noproxy','*','--silent','--show-error','--fail','--cacert',certificate,'--user','sync:ci-password',url,...args],{encoding:'utf8',maxBuffer:4*1024*1024});
+  const run=(url,...args)=>execFileSync('curl',['--noproxy','*','--silent','--show-error','--fail','--cacert',certificate,'--user','sync:ci-password',url,...args],{encoding:'utf8',maxBuffer:6*1024*1024});
   const inbox='imaps://localhost:3993/INBOX';
   return {
     async send(args){

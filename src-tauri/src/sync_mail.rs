@@ -2,6 +2,9 @@ use serde_json::{json,Value};
 use std::{io::Write,path::PathBuf,process::{Command,Stdio}};
 use tauri::Manager;
 
+const MAX_OUTBOUND_MAIL:usize=5*1024*1024;
+const MAX_INBOUND_MAIL:usize=6*1024*1024;
+
 #[derive(Clone)]
 struct Account {host:String,port:u16,user:String,password:String}
 fn field<'a>(v:&'a Value,k:&str,max:usize)->Result<&'a str,String>{
@@ -29,8 +32,9 @@ fn curl(a:&Account,scheme:&str,urlpath:&str,extra:&[&str])->Result<String,String
     if !matches!(scheme,"smtps"|"imaps"){return Err("mailTransportFailed".into());}
     let mut process=Command::new(curl_path());
     process.args(["--disable","--config","-","--silent","--fail","--tlsv1.2",
-        "--connect-timeout","12","--max-time","30","--max-filesize","4194304",
+        "--connect-timeout","12","--max-time","90","--max-filesize",&MAX_INBOUND_MAIL.to_string(),
         "--proto","=smtps,imaps"]);
+    if scheme=="smtps"{process.args(["--write-out","%{response_code}"]);}
     #[cfg(test)]
     if a.host=="localhost" {
         if let Some(cert)=std::env::var_os("TESSERA_TEST_CA"){process.arg("--cacert").arg(cert);}
@@ -43,8 +47,17 @@ fn curl(a:&Account,scheme:&str,urlpath:&str,extra:&[&str])->Result<String,String
         quoted(&format!("{}:{}",a.user,a.password)));
     child.stdin.take().ok_or("mailTransportFailed")?.write_all(cfg.as_bytes()).map_err(|_|"mailTransportFailed")?;
     let output=child.wait_with_output().map_err(|_|"mailTransportFailed")?;
-    if !output.status.success()||output.stdout.len()>4*1024*1024{return Err("mailTransportFailed".into());}
+    if !output.status.success(){
+        return Err(if scheme=="smtps"{smtp_failure(&output.stdout)}else{"mailTransportFailed"}.into());
+    }
+    if output.stdout.len()>MAX_INBOUND_MAIL{return Err("mailTransportFailed".into());}
     String::from_utf8(output.stdout).map_err(|_|"mailTransportFailed".into())
+}
+fn smtp_failure(code:&[u8])->&'static str{
+    match code{
+        b"452"|b"552"=>"mailStorageOrSizeRejected",
+        _=>"mailTransportFailed",
+    }
 }
 fn uuid(s:&str)->bool{
     s.len()==36&&s.bytes().enumerate().all(|(i,c)|if [8,13,18,23].contains(&i){c==b'-'}else{c.is_ascii_hexdigit()})
@@ -57,7 +70,7 @@ fn mime(args:&Value)->Result<String,String>{
     let source=field(args,"source",36)?;
     let id=field(args,"id",36)?;
     let offset=args.get("offset").and_then(Value::as_i64).ok_or("mailTransportFailed")?;
-    let payload=field(args,"payload",3*1024*1024)?;
+    let payload=field(args,"payload",MAX_OUTBOUND_MAIL)?;
     let addr=field(args,"address",254)?;
     if !matches!(kind,"packet"|"receipt"|"chunk")||!uuid(source)||!uuid(id)||!address(addr)||
         (kind=="chunk"&&offset<0)||(kind!="chunk"&&offset!=-1)||
@@ -69,6 +82,7 @@ fn mime(args:&Value)->Result<String,String>{
         out.push_str(std::str::from_utf8(row).map_err(|_|"mailTransportFailed")?);
         out.push_str("\r\n");
     }
+    if out.len()>MAX_OUTBOUND_MAIL{return Err("mailSizeRejected".into());}
     Ok(out)
 }
 #[tauri::command]
@@ -129,7 +143,7 @@ fn message(uid:u64,text:&str)->Option<Value>{
     if !matches!(kind,"packet"|"receipt"|"chunk")||!uuid(source)||!uuid(id)||
        (kind=="chunk"&&offset<0)||(kind!="chunk"&&offset!=-1){return None;}
     let payload:String=data.chars().filter(|c|!c.is_ascii_whitespace()).collect();
-    if payload.is_empty()||payload.len()>3*1024*1024||
+    if payload.is_empty()||payload.len()>MAX_OUTBOUND_MAIL||
        !payload.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'+'||b==b'/'||b==b'='){return None;}
     Some(json!({"uid":uid,"kind":kind,"source":source,"id":id,"offset":offset,"payload":payload}))
 }
@@ -173,7 +187,7 @@ mod tests{
         let args=json!({"smtpHost":"localhost","smtpPort":3465,"imapHost":"localhost","imapPort":3993,
           "user":"sync","password":"ci-password","address":"sync@localhost","kind":"packet",
           "source":"12345678-1234-4123-8123-123456789abc","id":"87654321-4321-4433-8433-123456789abc",
-          "offset":-1,"payload":"Y2lwaGVydGV4dA==","afterUid":0,"limit":16});
+          "offset":-1,"payload":"QUJD".repeat(1_260_000),"afterUid":0,"limit":16});
         send(&args,dir.path().to_owned()).expect("SMTP self-delivery");
         for _ in 0..12 {
             let result=fetch(&args).expect("IMAP fetch");
@@ -183,6 +197,9 @@ mod tests{
         panic!("Sent message missing in INBOX");
     }
     #[test]fn bounded_uid_and_plaintext_rejection(){
+        assert_eq!(smtp_failure(b"452"),"mailStorageOrSizeRejected");
+        assert_eq!(smtp_failure(b"552"),"mailStorageOrSizeRejected");
+        assert_eq!(smtp_failure(b"535"),"mailTransportFailed");
         assert_eq!(number("* STATUS INBOX (UIDVALIDITY 7 UIDNEXT 90)","UIDVALIDITY"),Some(7));
         assert_eq!(search_ids("* SEARCH 20 21 20 25\r\n",19,22),vec![20,21]);
         assert!(message(3,"Subject: private\r\n\r\nplaintext").is_none());

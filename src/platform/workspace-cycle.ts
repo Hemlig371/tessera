@@ -1,7 +1,7 @@
-import {apply,applyDeferredRemovals,collect,digest,legacyPartSize,safePath,type Packet,type State} from '../core/folder-sync';
+import {apply,applyDeferredRemovals,collect,digest,hasLocalChanges,safePath,type Packet,type State} from '../core/folder-sync';
 import {parseSyncInvitation} from '../core/sync-pairing';
-import {importWorkspaceKey} from '../core/mail-packet';
-import {batchPartSize,packetBytes,sendBatch} from '../core/mail-batch';
+import {currentMailFormat,importWorkspaceKey,mailFormats,type MailFormat} from '../core/mail-packet';
+import {partSizes,packetBytes,sendBatch} from '../core/mail-batch';
 import {mailAccount} from '../core/mail-account';
 import {files} from './folder-files';
 import {decryptMailItem,fetchWorkspacePage,sendWorkspacePacket,type Item} from './workspace-mail';
@@ -26,23 +26,38 @@ function storeValue<T>(db:IDBDatabase,key:string,action:'get'|'put'|'delete',val
     tx.oncomplete=()=>ok(req.result);tx.onabort=()=>fail(tx.error);
   });
 }
-function validate(p:Packet,legacy:boolean){
+function validate(p:Packet,format:MailFormat){
   const e=p?.event;
-  const size=legacy?legacyPartSize:batchPartSize;
+  const size=partSizes[format];
   if(!e||!uuid.test(e.id)||!uuid.test(e.device)||!safePath(e.path)||!['file','dir','remove','rmdir'].includes(e.op)||
     (e.base!==null&&!uuid.test(e.base))||!Number.isSafeInteger(e.time)||!Number.isSafeInteger(e.size)||e.size<0||e.size>maxSize||
     (e.op==='file'?!/^[0-9a-f]{64}$/.test(e.hash):e.size!==0)||
-    ((legacy||p.count!==1)&&p.count!==Math.max(1,Math.ceil(e.size/size)))||
+    ((format===2||p.count!==1)&&p.count!==Math.max(1,Math.ceil(e.size/size)))||
     !Number.isInteger(p.part)||p.part<0||p.part>=p.count||typeof p.body!=='string')throw Error('invalidPacket');
 }
 function workspaceSource(fingerprint:string){
   return [fingerprint.slice(0,8),fingerprint.slice(8,12),fingerprint.slice(12,16),fingerprint.slice(16,20),fingerprint.slice(20,32)].join('-');
 }
-async function readMessage(item:Item,key:CryptoKey,legacy:boolean):Promise<Packet[]>{
-  const decoded=JSON.parse(decoder.decode(await decryptMailItem(item,key,legacy)));
-  const packets:Packet[]=legacy?[decoded]:decoded?.packets;
+function transferKey(id:string,format:MailFormat){
+  if(format===2)return id;
+  return id+(format===3?':batch':':batch-v'+format);
+}
+function journalKey(folder:string,address:string,fingerprint:string){
+  return digest(encoder.encode(JSON.stringify([folder,address.trim().toLowerCase(),fingerprint])));
+}
+export async function checkLocalWorkspace(folder:string,address:string,invitation:string,limit:number,signal?:AbortSignal){
+  const prefix=await journalKey(folder,address,await digest(parseSyncInvitation(invitation)));
+  const db=await openStore();
+  try{
+    const state=await storeValue<Journal|undefined>(db,prefix,'get');
+    return await hasLocalChanges(files,state??{known:{}},limit,signal);
+  }finally{db.close();}
+}
+async function readMessage(item:Item,key:CryptoKey,format:MailFormat):Promise<Packet[]>{
+  const decoded=JSON.parse(decoder.decode(await decryptMailItem(item,key,format)));
+  const packets:Packet[]=format===2?[decoded]:decoded?.packets;
   if(!Array.isArray(packets)||!packets.length)throw Error('invalidPacket');
-  for(const packet of packets)validate(packet,legacy);
+  for(const packet of packets)validate(packet,format);
   if(packets.length>1&&packets.some(packet=>packet.count!==1))throw Error('invalidPacket');
   return packets;
 }
@@ -50,10 +65,14 @@ export async function synchronize(folder:string,address:string,password:string,i
   progress:(s:string)=>void){
   const raw=parseSyncInvitation(invitation), key=await importWorkspaceKey(raw), account=mailAccount(address,password);
   const fingerprint=await digest(raw);
-  const legacySource=workspaceSource(fingerprint);
   // Old clients can continue reading legacy mail without trying to parse a newer batch.
-  const batchSource=workspaceSource(await digest(encoder.encode('tessera-batch-v3:'+fingerprint)));
-  const prefix=await digest(encoder.encode(JSON.stringify([folder,address.toLowerCase(),fingerprint])));
+  const formats=new Map<string,MailFormat>();
+  for(const format of mailFormats){
+    const source=workspaceSource(format===2?fingerprint:await digest(encoder.encode('tessera-batch-v'+format+':'+fingerprint)));
+    formats.set(source,format);
+  }
+  const batchSource=[...formats.entries()].find(([,format])=>format===currentMailFormat)![0];
+  const prefix=await journalKey(folder,address,fingerprint);
   const db=await openStore();
   try {
     const state:Journal=await storeValue<Journal|undefined>(db,prefix,'get')??{device:crypto.randomUUID(),known:{},seen:{},cursor:0,validity:null};
@@ -73,14 +92,14 @@ export async function synchronize(folder:string,address:string,password:string,i
     const policy=JSON.stringify([rules,limit]);
     if(state.policy!==policy){state.cursor=0;state.policy=policy;await save();}
     let excluded=skipped;
-    async function receive(item:Item,packet:Packet,legacy:boolean){
+    async function receive(item:Item,packet:Packet,format:MailFormat){
       const event=packet.event;
       if(state.seen[event.id])return;
       if(ignore(event.path)||event.size>limit){excluded++;return;}
-      const size=legacy?legacyPartSize:batchPartSize;
+      const size=partSizes[format];
       let bytes=packetBytes(packet,size);
       if(packet.count>1){
-        const transfer=legacy?event.id:event.id+':batch';
+        const transfer=transferKey(event.id,format);
         const stage=prefix+':'+transfer+':';
         await storeValue(db,stage+packet.part,'put',item);
         const prior=incomplete[transfer];
@@ -92,7 +111,7 @@ export async function synchronize(folder:string,address:string,password:string,i
         for(let part=0;part<packet.count;part++){
           const saved=await storeValue<Item|undefined>(db,stage+part,'get');
           if(!saved)throw Error('missingStagedPart');
-          const [block]=await readMessage(saved,key,legacy);
+          const [block]=await readMessage(saved,key,format);
           if(!block||block.part!==part||block.count!==packet.count||
             JSON.stringify(block.event)!==JSON.stringify(event))throw Error('invalidParts');
           bytes.set(packetBytes(block,size),part*size);
@@ -101,7 +120,8 @@ export async function synchronize(folder:string,address:string,password:string,i
       progress('Получение пакета');
       record(await apply(files,state,event,bytes));
       const stagedKeys:string[]=[];
-      for(const transfer of [event.id,event.id+':batch']){
+      for(const format of mailFormats){
+        const transfer=transferKey(event.id,format);
         for(const part of incomplete[transfer]??[])stagedKeys.push(prefix+':'+transfer+':'+part);
         delete incomplete[transfer];
       }
@@ -115,9 +135,9 @@ export async function synchronize(folder:string,address:string,password:string,i
       if(state.validity!==null && state.validity!==page.uidValidity){state.cursor=0;state.validity=page.uidValidity;await save();continue;}
       state.validity=page.uidValidity;
       for(const item of page.messages){
-        const legacy=item.source===legacySource;
-        if(!legacy&&item.source!==batchSource)continue;
-        for(const packet of await readMessage(item,key,legacy))await receive(item,packet,legacy);
+        const format=formats.get(item.source);
+        if(format===undefined)continue;
+        for(const packet of await readMessage(item,key,format))await receive(item,packet,format);
       }
       const next=Number(page.lastFetchedUid);
       if(!Number.isSafeInteger(next)||next<state.cursor)throw Error('invalidCursor');

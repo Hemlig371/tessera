@@ -5,7 +5,7 @@ import {mailAccount} from './core/mail-account';
 import {parseSyncInvitation} from './core/sync-pairing';
 import {chooseFolder,currentFolder,finishWorkspace,withWorkspaceLock} from './platform/folder-files';
 import {syncSecretStore} from './platform/sync-secrets';
-import {listenForSync,quietLaunch,reportSync} from './platform/sync-launch';
+import {hideQuietWindow,listenForSync,quietLaunch,reportSync} from './platform/sync-launch';
 import {checkLocalWorkspace,synchronize} from './platform/workspace-cycle';
 import './ui/workspace.css';
 
@@ -43,7 +43,10 @@ function App(){
   },[ready,folder,address,key,limit,settings,busy,status,quiet]);
   const runRequested=useEffectEvent(()=>{
     if(!ready)return;
-    if(folder&&address&&password&&key)void run(false,true);
+    if(folder&&address&&password&&key){
+      if(quiet)void hideQuietWindow().catch(()=>{}).then(()=>run(false,true));
+      else void run(false,true);
+    }
     else void presentReport('Сначала настройте рабочую папку, почту и ключ.');
   });
   useEffect(()=>{

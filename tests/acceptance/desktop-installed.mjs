@@ -91,7 +91,7 @@ try{
     ['group-key','tessera-workspace:1:'+randomBytes(32).toString('base64')],
   ]){
     const target='app.tessera.personal.workspace.v1.'+name;
-    if(windows)execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',vault,'store',target],{input:value,stdio:['pipe','ignore','ignore']});
+    if(windows)execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',vault,'store',target],{input:value,stdio:['pipe','ignore','ignore'],timeout:15000});
     // The records are random fixtures on a disposable hosted runner. Avoid a Keychain UI prompt.
     else execFileSync('security',['add-generic-password','-a','tessera','-s',target,'-w',value,'-A'],{stdio:'ignore'});
     targets.push(target);
@@ -121,7 +121,7 @@ try{
   },'Packaged desktop app did not restore the exact file');
   console.log('Packaged desktop app passed a binary round trip through isolated SMTPS and IMAPS.');
 }catch(error){
-  const status=appStatus.split(/\r?\n/).find(line=>/^(Почта приняла:|Обмен не завершён|Сначала настройте|Не удалось)/.test(line));
+  const status=appStatus.split(/\r?\n/).filter(line=>/^(Tessera: sync settings loaded|Почта приняла:|Обмен не завершён|Сначала настройте|Не удалось)/.test(line));
   console.error('Installed-app diagnosis', {tunnelCounts,exitCode:app?.exitCode,status});
   throw error;
 }finally{

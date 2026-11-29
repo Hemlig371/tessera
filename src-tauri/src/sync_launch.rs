@@ -10,6 +10,17 @@ pub fn workspace_quiet_launch() -> bool {
 }
 
 #[tauri::command]
+pub fn workspace_hide_quiet_window(app:tauri::AppHandle) -> Result<(),String> {
+    if workspace_quiet_launch(){
+        eprintln!("Tessera: sync settings loaded");
+        if let Some(window)=app.get_webview_window("main"){
+            window.hide().map_err(|_|"windowUnavailable")?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn workspace_report_sync(app:tauri::AppHandle, message:String) -> Result<(),String> {
     if message.len()>1024 || message.chars().any(char::is_control){
         return Err("invalidSyncReport".into());

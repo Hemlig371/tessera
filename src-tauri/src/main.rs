@@ -24,8 +24,8 @@ fn main() {
                 }
                 #[cfg(target_os="macos")]
                 if sync_launch::workspace_quiet_launch(){
-                    // An ordered-out WKWebView can suspend startup despite its throttle policy.
-                    window.set_position(tauri::PhysicalPosition::new(-32_000,-32_000))?;
+                    // WebKit needs an onscreen window to initialize reliably.
+                    // The frontend hides it after loading the saved configuration.
                     window.show()?;
                 }
             }
@@ -34,6 +34,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             workspace::workspace_finish, workspace::workspace_choose, workspace::workspace_io,
             sync_launch::workspace_quiet_launch, sync_launch::workspace_report_sync,
+            sync_launch::workspace_hide_quiet_window,
             sync_secrets::sync_secret_store, sync_secrets::sync_secret_load,
             sync_secrets::sync_secret_remove, sync_mail::sync_mail_send, sync_mail::sync_mail_fetch
         ])

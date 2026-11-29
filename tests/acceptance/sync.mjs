@@ -36,7 +36,7 @@ async function device(name,oneShot){
     await writeFile(join(dir,'one-shot.txt'),'one shot');
   }
   await page.exposeFunction('nativeInvoke',async(cmd,arg)=>{
-    if(cmd==='workspace_quiet_launch')return !!oneShot;
+    if(cmd==='workspace_launch_mode')return !!oneShot;
     if(cmd==='workspace_report_sync'){reports.push(arg.message);return;}
     if(cmd==='workspace_choose')return dir;
     if(cmd==='sync_secret_load')return secrets.get(arg.name)||null;

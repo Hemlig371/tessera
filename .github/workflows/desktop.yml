@@ -63,14 +63,16 @@ jobs:
           hdiutil attach src-tauri/target/release/bundle/dmg/*.dmg -readonly -nobrowse -mountpoint "$volume"
           app=$(find "$volume" -maxdepth 1 -name '*.app' | head -1)
           test -d "$app"
-          "$app/Contents/MacOS/tessera" &
+          installed="$RUNNER_TEMP/Tessera.app"
+          ditto "$app" "$installed"
+          hdiutil detach "$volume"
+          "$installed/Contents/MacOS/tessera" &
           pid=$!
           sleep 8
           kill -0 "$pid"
           kill "$pid"
           wait "$pid" || true
-          node tests/acceptance/desktop-installed.mjs "$app/Contents/MacOS/tessera"
-          hdiutil detach "$volume"
+          node tests/acceptance/desktop-installed.mjs "$installed/Contents/MacOS/tessera"
       - uses: actions/upload-artifact@v4
         with:
           name: tessera-${{ matrix.artifact }}

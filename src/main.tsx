@@ -14,7 +14,7 @@ function App(){
   const [key,setKey]=useState(''),[show,setShow]=useState(false),[settings,setSettings]=useState(true);
   const [limit,setLimit]=useState(Number(localStorage.getItem('limit')||16));
   const [status,setStatus]=useState(''),[busy,setBusy]=useState(false),[ready,setReady]=useState(false);
-  const [localStatus,setLocalStatus]=useState('Проверка локальной папки');
+  const [localStatus,setLocalStatus]=useState('');
   const [quiet,setQuiet]=useState(false);
   const running=useRef(false);
   const started=useRef(false);
@@ -104,6 +104,9 @@ function App(){
       setBusy(false);
     }
   }
+  const localSummary=ready&&folder&&address&&key&&!settings&&!quiet
+    ?localStatus||'Проверка локальной папки'
+    :'';
   return <main><header>Tessera</header><fieldset disabled={busy||!ready}><section><h1>Рабочая папка</h1>
     {folder && <p>{folder}</p>}<button onClick={async()=>{try {const p=await withWorkspaceLock(chooseFolder);if(p){setFolder(p);setStatus('');}}catch(error){setStatus(error instanceof Error&&error.message==='syncInProgress'?'Синхронизация уже идёт.':'Папка недоступна');}}}>{folder?'Изменить папку':'Выбрать папку'}</button></section>
     <section><button onClick={()=>setSettings(!settings)}>Подключение</button>{settings&&<div className="fields">
@@ -116,6 +119,6 @@ function App(){
     <label className="toggle"><input type="checkbox" defaultChecked={localStorage.getItem('auto-close')==='yes'} onChange={e=>localStorage.setItem('auto-close',e.target.checked?'yes':'no')}/>Закрыть Tessera после успешного обмена</label>
     <button disabled={!folder||!key||!password||!address} onClick={()=>run(true)}>Отправить полный снимок</button></div>}</section>
     <button className="sync" disabled={!folder||!key||!password||!address} onClick={()=>run(false)}>Синхронизировать</button>
-    </fieldset><p role="status">{status||localStatus}</p></main>;
+    </fieldset><p role="status">{status||localSummary}</p></main>;
 }
 createRoot(document.getElementById('root')!).render(<App/>);

@@ -31,7 +31,7 @@ function storeValue<T>(db:IDBDatabase,key:string,action:'get'|'put'|'delete',val
 function validate(p:Packet,format:MailFormat){
   const e=p?.event;
   const size=partSizes[format];
-  if(!e||!uuid.test(e.id)||!uuid.test(e.device)||!safePath(e.path)||!['file','dir','remove','rmdir'].includes(e.op)||
+  if(!e||!uuid.test(e.id)||!uuid.test(e.device)||typeof e.path!=='string'||!['file','dir','remove','rmdir'].includes(e.op)||
     (e.base!==null&&!uuid.test(e.base))||!Number.isSafeInteger(e.time)||!Number.isSafeInteger(e.size)||e.size<0||e.size>maxSize||
     (e.supersedes!==undefined&&(e.op!=='file'||!Array.isArray(e.supersedes)||e.supersedes.some(id=>
       typeof id!=='string'||!uuid.test(id)||id===e.id||id===e.base)))||
@@ -111,7 +111,7 @@ export async function synchronize(folder:string,address:string,password:string,i
       if(state.seen[event.id])return;
       const retired=obsolete[event.id];
       if(event.op==='file'&&retired?.path===event.path&&(!retired.device||retired.device===event.device))return;
-      if(ignore(event.path)||event.size>limit){excluded++;return;}
+      if(!safePath(event.path)||ignore(event.path)||event.size>limit){excluded++;return;}
       const size=partSizes[format];
       let bytes=packetBytes(packet,size);
       if(packet.count>1){

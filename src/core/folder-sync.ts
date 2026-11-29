@@ -27,7 +27,9 @@ export async function digest(bytes:Uint8Array<ArrayBuffer>) {
 }
 export function safePath(path:string) {
   return path.length>0 && path.length<4096 && path.split('/').every(p=>p && p!=='.' && p!=='..' &&
-    !/[\\:\x00-\x1f]/.test(p) && !['__proto__','prototype','constructor'].includes(p));
+    !/[\\:<>"|?*\x00-\x1f\x7f-\x9f]/.test(p) && !/[. ]$/.test(p) &&
+    !/^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$/i.test(p.split('.')[0]?.trimEnd()??'') &&
+    !['__proto__','prototype','constructor'].includes(p));
 }
 export function exclusions(text:string) {
   const rules=text.split(/\r?\n/).map(s=>s.trim()).filter(s=>s && !s.startsWith('#')).map(s=>{

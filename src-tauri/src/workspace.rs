@@ -31,10 +31,18 @@ fn internal_name(name:&str)->bool{
     let name=name.to_ascii_lowercase();
     name.starts_with(".tessera-recovery-") || name.starts_with(".tessera-stage-")
 }
+fn portable_name(name:&str)->bool{
+    if name.is_empty() || name.ends_with(['.',' ']) || name.contains(['\\',':','<','>','"','|','?','*'])
+        || name.chars().any(char::is_control){return false;}
+    let stem=name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    if matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"CONIN$"|"CONOUT$"){return false;}
+    !["COM","LPT"].iter().any(|prefix|stem.strip_prefix(*prefix)
+        .is_some_and(|suffix|matches!(suffix,"1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³")))
+}
 fn child(base:&Path,relative:&str)->Result<PathBuf,String>{
     let mut path=base.to_owned();
     for name in relative.split('/') {
-        if name.is_empty() || name=="." || name==".." || name.contains(['\\',':','\0']) || internal_name(name) {return Err("unsupportedPath".into())}
+        if !portable_name(name) || internal_name(name) {return Err("unsupportedPath".into())}
         path.push(name);
         match fs::symlink_metadata(&path) {
             Ok(m) if m.file_type().is_symlink()=>return Err("unsupportedPath".into()),
@@ -57,8 +65,10 @@ fn walk(base:&Path,dir:&Path,out:&mut Vec<Value>)->Result<(),String>{
         if p.file_name().is_some_and(|name|internal_name(&name.to_string_lossy())){continue}
         let m=fs::symlink_metadata(&p).map_err(failure)?;
         if m.file_type().is_symlink(){return Err("unsupportedPath".into())}
-        let relative=p.strip_prefix(base).map_err(failure)?.to_str().ok_or("unsupportedPath")?.replace('\\',"/");
-        child(base,&relative)?;
+        let relative=p.strip_prefix(base).map_err(failure)?.iter()
+            .map(|part|part.to_str().ok_or("unsupportedPath")).collect::<Result<Vec<_>,_>>()?.join("/");
+        // Keep unsupported local entries in the listing so an old journal never treats them as deleted.
+        if relative.split('/').all(portable_name){child(base,&relative)?;}
         let ms=m.modified().map_err(failure)?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         out.push(json!({"path":relative,"dir":m.is_dir(),"size":m.len(),"time":ms}));
         if m.is_dir(){walk(base,&p,out)?}
@@ -182,6 +192,16 @@ pub fn workspace_finish(app:tauri::AppHandle){app.exit(0);}
 #[cfg(test)]
 mod recovery_tests{
     use super::*;
+
+    #[test]
+    fn rejects_platform_path_aliases(){
+        let directory=tempfile::tempdir().unwrap();
+        let root=directory.path().canonicalize().unwrap();
+        for path in ["notes. ","../notes","notes:stream","nested/NUL.txt","COM¹.log"]{
+            assert_eq!(child(&root,path),Err("unsupportedPath".into()));
+        }
+        assert!(child(&root,"nested/note.md").is_ok());
+    }
 
     #[test]
     fn a_late_editor_write_survives_replacement(){

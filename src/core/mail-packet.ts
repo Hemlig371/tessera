@@ -1,10 +1,10 @@
 // Only ciphertext and a protocol prefix leave this module for the mail transport.
 const encoder = new TextEncoder();
 const ivSize = 12;
-export const mailFormats = [2,3,4] as const;
+export const mailFormats = [2,3,4,5] as const;
 export type MailFormat = typeof mailFormats[number];
-export const currentMailFormat = 4;
-const limits = {2:512*1024,3:4*1024*1024,4:7*1024*1024};
+export const currentMailFormat = 5;
+const limits = {2:512*1024,3:4*1024*1024,4:7*1024*1024,5:16*1024*1024};
 export const packetLimit = limits[currentMailFormat];
 
 export async function importWorkspaceKey(raw: Uint8Array<ArrayBuffer>) {

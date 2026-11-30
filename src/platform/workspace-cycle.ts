@@ -69,7 +69,7 @@ async function readMessage(item:Item,key:CryptoKey,format:MailFormat):Promise<Pa
   const packets:Packet[]=format===2?[decoded]:decoded?.packets;
   if(!Array.isArray(packets)||!packets.length)throw Error('invalidPacket');
   for(const packet of packets)validate(packet,format);
-  if(packets.length>1&&packets.some(packet=>packet.count!==1))throw Error('invalidPacket');
+  if(format<5&&packets.length>1&&packets.some(packet=>packet.count!==1))throw Error('invalidPacket');
   return packets;
 }
 export async function synchronize(folder:string,address:string,password:string,invitation:string,limit:number,full:boolean,
@@ -136,7 +136,7 @@ export async function synchronize(folder:string,address:string,password:string,i
         for(let part=0;part<packet.count;part++){
           const saved=await storeValue<Item|undefined>(db,stage+part,'get');
           if(!saved)throw Error('missingStagedPart');
-          const [block]=await readMessage(saved,key,format);
+          const block=(await readMessage(saved,key,format)).find(candidate=>candidate.event.id===event.id&&candidate.part===part);
           if(!block||block.part!==part||block.count!==packet.count||
             JSON.stringify(block.event)!==JSON.stringify(event))throw Error('invalidParts');
           bytes.set(packetBytes(block,size),part*size);

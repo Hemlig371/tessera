@@ -15,7 +15,7 @@ export type Files = {
 };
 export type Packet = {event:Operation;part:number;count:number;body:string};
 export type Transfer = {event:Operation;bytes:Uint8Array<ArrayBuffer>};
-const batchBudget=3584*1024;
+const batchBudget=11*1024*1024;
 export function b64(bytes:Uint8Array) {
   let text='';
   for(let i=0;i<bytes.length;i+=8192) text+=String.fromCharCode(...bytes.subarray(i,i+8192));

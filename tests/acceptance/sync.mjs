@@ -302,6 +302,18 @@ try{
     messages.push({...messages.at(-1),uid:messages.length+1});
     assert.match(await sync(bulkReceiver),/Обновлено: 0/);
 
+    const compact=await device('compact-snapshot');
+    const compactReceiver=await device('compact-receiver');
+    await compact.page.getByRole('button',{name:'Создать ключ'}).click();
+    await compactReceiver.page.getByLabel('Ключ пространства').fill(await compact.page.getByLabel('Ключ пространства').inputValue());
+    const files=[Buffer.alloc(3_090_000,65),Buffer.alloc(3_100_000,66),Buffer.alloc(600_000,67)];
+    for(const [index,data] of files.entries())await writeFile(join(compact.dir,'compact-'+index+'.txt'),data);
+    const previous=messages.length;
+    assert.match(await sync(compact),/Почта приняла: 3/);
+    assert.equal(messages.length-previous,1,'A compressible 6.79 MB folder fits into one letter');
+    assert.match(await sync(compactReceiver),/Обновлено: 3/);
+    for(const [index,data] of files.entries())assert.deepEqual(await readFile(join(compactReceiver.dir,'compact-'+index+'.txt')),data);
+
     const quiet=await device('quiet','tessera-workspace:1:'+randomBytes(32).toString('base64'));
     await quiet.page.getByText(/Почта приняла: 1/).waitFor();
     await quiet.page.waitForFunction(()=>!document.querySelector('fieldset').disabled);

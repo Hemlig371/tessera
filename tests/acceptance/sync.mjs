@@ -130,6 +130,8 @@ try{
   await writeFile(join(left.dir,'.tesseraignore'),'*.tmp');
   await writeFile(join(left.dir,'skip.tmp'),'ignored');
   await writeFile(join(left.dir,'.tessera-recovery-fixture'),'local recovery only');
+  await mkdir(join(left.dir,'.tessera-trash'),{recursive:true});
+  await writeFile(join(left.dir,'.tessera-trash','private.txt'),'local trash only');
   await sync(left);
   assert.equal(messages.length,1);
   const wire=JSON.stringify(messages);
@@ -161,6 +163,7 @@ try{
   assert.ok((await stat(join(right.dir,'empty'))).isDirectory());
   assert.ok(!(await readdir(right.dir)).includes('skip.tmp'));
   assert.ok(!(await readdir(right.dir)).includes('.tessera-recovery-fixture'));
+  assert.ok(!(await readdir(right.dir)).includes('.tessera-trash'));
   const beforeCheck=messages.length;
   await right.page.reload();
   await right.page.getByText('Локальных изменений нет',{exact:true}).waitFor();

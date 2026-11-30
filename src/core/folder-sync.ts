@@ -57,7 +57,7 @@ export async function scan(files:Files,limit:number){
   const excluded=exclusions(rules);
   const oversized=new Set(listing.filter(row=>!row.dir && row.size>limit).map(row=>row.path));
   const ignore=(path:string)=>excluded(path)||oversized.has(path)||path.split('/').some(name=>
-    /^\.tessera-(?:recovery-|stage-|[0-9a-f-]{36}\.(?:tmp|bak)$)/i.test(name));
+    /^\.tessera-(?:trash$|recovery-|stage-|[0-9a-f-]{36}\.(?:tmp|bak)$)/i.test(name));
   const present=new Set(listing.map(e=>e.path));
   const skipped=listing.filter(row=>oversized.has(row.path) && !excluded(row.path)).length;
   return {listing,rules,ignore,present,skipped};

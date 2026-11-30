@@ -19,13 +19,13 @@ permissions:
   contents: write
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_commit.message == 'Release Tessera 1.1.1'))
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_commit.message == 'Release Tessera 1.1.2'))
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       ACCEPTANCE_RUN: ${{ inputs.run || github.event.workflow_run.id }}
-      VERSION: ${{ inputs.version || '1.1.1' }}
+      VERSION: ${{ inputs.version || '1.1.2' }}
     steps:
       - name: Verify the green acceptance run
         id: acceptance
@@ -53,7 +53,7 @@ jobs:
 
           - Подключение к Mail.ru, Яндексу и Gmail по профилю или к другому серверу с ручными параметрами SMTP и IMAP.
           - Лимит готового письма 5, 10, 15 или 20 МиБ с учётом предела SMTP-сервера. Лимит файла по умолчанию 10 МиБ.
-          - Получение писем по UID с локальной проверкой заголовков вместо серверного поиска по нестандартным заголовкам. Повторное сканирование ранее пропущенных писем. Исправление разбора заголовков Android. Совместимость с реальными почтовыми серверами требует практической проверки.
+          - Общая локальная корзина .tessera-trash для завершённых операций удаления и замены, без отдельных служебных папок для каждого файла. Корзина исключена из синхронизации, очистка ручная. Аварийное восстановление сохранено.
 
           [Инструкция по настройке](https://github.com/$GH_REPO/blob/$TESTED_COMMIT/README.md) · [Сборка и сквозные проверки](https://github.com/$GH_REPO/actions/runs/$ACCEPTANCE_RUN)
 

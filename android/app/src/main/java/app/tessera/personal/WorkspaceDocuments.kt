@@ -15,7 +15,7 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
     private val log = context.getSharedPreferences("workspace-replacement",Context.MODE_PRIVATE)
     private val directory = D.Document.MIME_TYPE_DIR
     private val legacyTemporaryName = Regex("\\.tessera-[0-9a-f-]{36}\\.(tmp|bak)",RegexOption.IGNORE_CASE)
-    private fun internalName(name:String)=name.startsWith(".tessera-recovery-",ignoreCase=true) ||
+    private fun internalName(name:String)=name.equals(".tessera-trash",ignoreCase=true) || name.startsWith(".tessera-recovery-",ignoreCase=true) ||
         name.startsWith(".tessera-stage-",ignoreCase=true) || legacyTemporaryName.matches(name)
     private fun containsUserEntries(uri:Uri)=children(uri).any { !internalName(it.name) }
     private data class Entry(val uri:Uri,val name:String,val dir:Boolean,val size:Long,val time:Long)
@@ -62,6 +62,21 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
         check(children(parent).any { it.name==name && it.uri==renamed })
         return renamed
     }
+    private fun archiveToTrash(parent:Uri,saved:Uri,name:String) {
+        // Only completed transactions reach this helper. A provider failure leaves the backup intact.
+        runCatching {
+            val existing=children(root).singleOrNull { it.name.equals(".tessera-trash",true) }
+            val trash=if(existing!=null){check(existing.dir);existing.uri}
+                else create(root,".tessera-trash",directory)
+            val moved=requireNotNull(D.moveDocument(resolver,saved,parent,trash))
+            val dot=name.lastIndexOf('.')
+            val ext=if(dot>0 && name.length-dot<=17)name.substring(dot) else ""
+            val stem=if(ext.isNotEmpty())name.substring(0,dot) else name
+            val short=stem.take(32).trimEnd()
+            val finalName="${short}_${System.currentTimeMillis()}_${UUID.randomUUID()}$ext"
+            rename(trash,moved,finalName)
+        }
+    }
     private fun clearTransaction() {
         check(log.edit().remove(tree.toString()).commit())
     }
@@ -77,6 +92,7 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
         // Leave that file intact if something already occupies the destination.
         rows.singleOrNull { !it.dir && it.name==tx.optString("temp") }?.let {check(D.deleteDocument(resolver,it.uri))}
         clearTransaction()
+        if(old!=null && target!=null)archiveToTrash(parent,old.uri,tx.getString("name"))
     }
     fun run(op:String,path:String,data:String?,expected:String?):Any? {
         recover()
@@ -124,6 +140,7 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
                 val saved=rename(parent,entry.uri,backup)
                 if(entry.dir)check(!containsUserEntries(saved))else check(hash(saved)==expected)
                 clearTransaction()
+                archiveToTrash(parent,saved,name)
             } finally { recover() }
             return null
         }

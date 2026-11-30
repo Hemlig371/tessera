@@ -29,7 +29,7 @@ fn root(app:&tauri::AppHandle)->Result<PathBuf,String>{
 }
 fn internal_name(name:&str)->bool{
     let name=name.to_ascii_lowercase();
-    name.starts_with(".tessera-recovery-") || name.starts_with(".tessera-stage-")
+    name==".tessera-trash" || name.starts_with(".tessera-recovery-") || name.starts_with(".tessera-stage-")
 }
 fn portable_name(name:&str)->bool{
     if name.is_empty() || name.ends_with(['.',' ']) || name.contains(['\\',':','<','>','"','|','?','*'])
@@ -128,7 +128,38 @@ fn recover_archive(parent:&Path,archive:&Path)->Result<(),String>{
     }
     fs::remove_file(marker).map_err(failure)
 }
-fn retain_before_change(path:&Path,validate:impl FnOnce(&Path)->Result<(),String>,
+fn archive_to_trash(base:&Path,archive:&Path,saved:&Path)->Result<(),String>{
+    let trash=base.join(".tessera-trash");
+    match fs::create_dir(&trash){
+        Ok(())=>{},
+        Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
+        Err(e)=>return Err(failure(e)),
+    }
+    if !fs::symlink_metadata(&trash).map_err(failure)?.file_type().is_dir() ||
+        !trash.canonicalize().map_err(failure)?.starts_with(base){
+        return Err("workspaceUnavailable".into());
+    }
+    let name=saved.file_name().and_then(|n|n.to_str()).ok_or("unsupportedPath")?;
+    let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+    let id=archive.file_name().and_then(|n|n.to_str()).and_then(|n|n.strip_prefix(".tessera-recovery-")).ok_or("unsupportedPath")?;
+    let (stem,ext)=if let Some((stem,ext))=name.rsplit_once('.') {
+        if !stem.is_empty() && ext.chars().count()<=16 {(stem,format!(".{ext}"))}else{(name,String::new())}
+    }else{(name,String::new())};
+    let short=stem.chars().take(32).collect::<String>();
+    let target=trash.join(format!("{short}_{timestamp}_{id}{ext}"));
+    let kind=fs::symlink_metadata(saved).map_err(failure)?.file_type();
+    if kind.is_file(){
+        // Link without clobbering and keep the original inode for open editor handles.
+        fs::hard_link(saved,&target).map_err(failure)?;
+        fs::remove_file(saved).map_err(failure)?;
+    }else if kind.is_dir(){
+        if fs::symlink_metadata(&target).is_ok(){return Err("workspaceUnavailable".into())}
+        fs::rename(saved,target).map_err(failure)?;
+    }else{return Err("workspaceUnavailable".into())}
+    fs::remove_dir(archive.join("contents")).map_err(failure)?;
+    fs::remove_dir(archive).map_err(failure)
+}
+fn retain_before_change(base:&Path,path:&Path,validate:impl FnOnce(&Path)->Result<(),String>,
     change:impl FnOnce()->Result<(),String>)->Result<(),String>{
     let parent=path.parent().ok_or("unsupportedPath")?;
     let name=path.file_name().ok_or("unsupportedPath")?;
@@ -143,6 +174,8 @@ fn retain_before_change(path:&Path,validate:impl FnOnce(&Path)->Result<(),String
     let outcome=validate(&saved).and_then(|()|change());
     if outcome.is_ok(){
         fs::remove_file(marker).map_err(failure)?;
+        // The operation has committed. If archiving fails, retain the local recovery copy.
+        let _=archive_to_trash(base,&archive,&saved);
     }else{
         recover_archive(parent,&archive)?;
     }
@@ -174,12 +207,12 @@ pub async fn workspace_io(app:tauri::AppHandle,op:String,path:String,data:Option
             "mkdir"=>{fs::create_dir_all(p).map_err(failure)?;Ok(Value::Null)},
             "rmdir"=>{
                 require_empty_workspace_dir(&p)?;
-                retain_before_change(&p,require_empty_workspace_dir,||Ok(()))?;
+                retain_before_change(&base,&p,require_empty_workspace_dir,||Ok(()))?;
                 Ok(Value::Null)
             },
             "remove"=>{
                 check(&p,expected.as_deref())?;
-                retain_before_change(&p,|saved|check(saved,expected.as_deref()),||Ok(()))?;
+                retain_before_change(&base,&p,|saved|check(saved,expected.as_deref()),||Ok(()))?;
                 Ok(Value::Null)
             },
             "write"=>{
@@ -191,7 +224,7 @@ pub async fn workspace_io(app:tauri::AppHandle,op:String,path:String,data:Option
                 stage.write_all(&raw).map_err(failure)?;stage.as_file().sync_all().map_err(failure)?;
                 check(&p,expected.as_deref())?;
                 let install=||stage.persist_noclobber(&p).map(|_|()).map_err(failure);
-                if expected.is_some(){retain_before_change(&p,|saved|check(saved,expected.as_deref()),install)?;}else{install()?;}
+                if expected.is_some(){retain_before_change(&base,&p,|saved|check(saved,expected.as_deref()),install)?;}else{install()?;}
                 Ok(Value::Null)
             },
             _=>Err("invalidOperation".into())
@@ -233,20 +266,22 @@ mod recovery_tests{
     #[test]
     fn a_late_editor_write_survives_replacement(){
         let directory=tempfile::tempdir().unwrap();
-        let file=directory.path().join("fixture.txt");
+        let base=directory.path().canonicalize().unwrap();
+        let file=base.join("fixture.txt");
         fs::write(&file,b"before").unwrap();
         let expected=format!("{:x}",Sha256::digest(b"before"));
-        let mut recovery=None;
-        retain_before_change(&file,|saved|{
+        retain_before_change(&base,&file,|saved|{
             check(saved,Some(&expected))?;
             fs::write(saved,b"saved by editor").map_err(failure)?;
-            recovery=Some(saved.to_owned());
             Ok(())
         },||{
             fs::write(&file,b"new revision").map_err(failure)
         }).unwrap();
         assert_eq!(fs::read(&file).unwrap(),b"new revision");
-        assert_eq!(fs::read(recovery.unwrap()).unwrap(),b"saved by editor");
+        let entries=fs::read_dir(base.join(".tessera-trash")).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        assert_eq!(entries.len(),1);
+        assert!(entries[0].file_type().unwrap().is_file());
+        assert_eq!(fs::read(entries[0].path()).unwrap(),b"saved by editor");
     }
 
     #[test]
@@ -255,12 +290,33 @@ mod recovery_tests{
         let folder=directory.path().join("nested");
         fs::create_dir(&folder).unwrap();
         require_empty_workspace_dir(&folder).unwrap();
-        let unchanged=retain_before_change(&folder,|saved|{
+        let unchanged=retain_before_change(directory.path(),&folder,|saved|{
             fs::write(saved.join("added.txt"),b"local only").map_err(failure)?;
             require_empty_workspace_dir(saved)
         },||Ok(()));
         assert_eq!(unchanged,Err("workspaceChanged".to_owned()));
         assert_eq!(fs::read(folder.join("added.txt")).unwrap(),b"local only");
+    }
+
+    #[test]
+    fn completed_deletions_share_one_trash_without_overwriting(){
+        let directory=tempfile::tempdir().unwrap();
+        let base=directory.path().canonicalize().unwrap();
+        let file=base.join("fixture.txt");
+        for value in [b"first".as_slice(),b"second".as_slice()]{
+            fs::write(&file,value).unwrap();
+            retain_before_change(&base,&file,|_|Ok(()),||Ok(())).unwrap();
+            assert!(!file.exists());
+        }
+        let mut copies=fs::read_dir(base.join(".tessera-trash")).unwrap()
+            .map(|entry|fs::read(entry.unwrap().path()).unwrap()).collect::<Vec<_>>();
+        copies.sort();
+        assert_eq!(copies,vec![b"first".to_vec(),b"second".to_vec()]);
+        assert_eq!(fs::read_dir(&base).unwrap().count(),1);
+        let mut listing=Vec::new();
+        walk(&base,&base,&mut listing,&regex::RegexSet::empty(),true).unwrap();
+        assert!(listing.is_empty());
+        assert_eq!(child(&base,".tessera-trash/fixture.txt"),Err("unsupportedPath".into()));
     }
 
     #[test]

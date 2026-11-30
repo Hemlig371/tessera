@@ -1,4 +1,4 @@
-name: Workspace Desktop
+name: Workspace Acceptance
 on: [push, workflow_dispatch]
 permissions:
   contents: read
@@ -54,6 +54,14 @@ jobs:
           }
           node tests/acceptance/desktop-installed.mjs $exe.FullName
           if ($LASTEXITCODE -ne 0) { throw "Installed sync acceptance failed" }
+          node tests/acceptance/desktop-installed.mjs $exe.FullName seed exchange/from-desktop
+          if ($LASTEXITCODE -ne 0) { throw "Desktop exchange setup failed" }
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: tessera-exchange-desktop
+          path: exchange/from-desktop/
+          if-no-files-found: error
       - name: Mount and launch macOS application
         if: runner.os == 'macOS'
         timeout-minutes: 4
@@ -80,3 +88,34 @@ jobs:
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/dmg/*.dmg
           if-no-files-found: error
+  android:
+    needs: desktop
+    uses: ./.github/workflows/android.yml
+    with:
+      exchange: true
+  verify-android-on-windows:
+    needs: android
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 24}
+      - uses: actions/download-artifact@v4
+        with:
+          name: tessera-windows
+          path: exchange/installer
+      - uses: actions/download-artifact@v4
+        with:
+          name: tessera-exchange-android
+          path: exchange/from-android
+      - name: Restore the file sent by Android using the installed Windows app
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $installer = Get-ChildItem exchange/installer -Recurse -Filter *.exe | Select-Object -First 1
+          $location = Join-Path $env:RUNNER_TEMP TesseraExchange
+          $install = Start-Process $installer.FullName -ArgumentList "/S","/D=$location" -PassThru -Wait
+          if ($install.ExitCode -ne 0) { throw "Installation failed" }
+          $exe = Get-ChildItem $location -Recurse -Filter tessera.exe | Select-Object -First 1
+          node tests/acceptance/desktop-installed.mjs $exe.FullName verify exchange/from-android
+          if ($LASTEXITCODE -ne 0) { throw "Android to Windows exchange failed" }

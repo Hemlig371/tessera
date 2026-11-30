@@ -1,5 +1,11 @@
 name: Workspace Android
-on: [push, workflow_dispatch]
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      exchange:
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -70,6 +76,39 @@ jobs:
             adb shell pidof app.tessera.personal
             if adb shell run-as app.tessera.personal id; then exit 1; fi
             node tests/acceptance/android-quick.mjs
+      - uses: actions/download-artifact@v4
+        if: inputs.exchange
+        with:
+          name: tessera-exchange-desktop
+          path: exchange/from-desktop
+      - uses: reactivecircus/android-emulator-runner@v2
+        if: inputs.exchange
+        with:
+          api-level: 33
+          target: google_apis
+          arch: x86_64
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -writable-system
+          script: |
+            adb root
+            adb wait-for-device
+            adb disable-verity
+            adb reboot
+            adb wait-for-device
+            timeout 90 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\\r")" = 1 ]; do sleep 1; done'
+            adb root
+            adb wait-for-device
+            adb remount
+            adb shell wm dismiss-keyguard
+            adb shell wm size 1080x1920
+            adb shell wm density 240
+            adb install release/Tessera-Android.apk
+            node tests/acceptance/android-exchange.mjs exchange/from-desktop exchange/from-android
+      - uses: actions/upload-artifact@v4
+        if: inputs.exchange
+        with:
+          name: tessera-exchange-android
+          path: exchange/from-android/
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: tessera-android-release

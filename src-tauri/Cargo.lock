@@ -3833,10 +3833,11 @@ dependencies = [
 
 [[package]]
 name = "tessera"
-version = "0.25.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.21.7",
  "notify-rust",
+ "regex",
  "serde_json",
  "sha2",
  "tauri",

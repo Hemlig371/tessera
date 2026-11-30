@@ -8,7 +8,7 @@ export type State = {
   outgoing?:Record<string,Operation>; deferredRemovals?:Record<string,Operation>;
 };
 export type Files = {
-  list():Promise<Entry[]>; read(path:string):Promise<Uint8Array<ArrayBuffer>>;
+  list(excluded?:readonly string[],parent?:string):Promise<Entry[]>; read(path:string):Promise<Uint8Array<ArrayBuffer>>;
   kind(path:string):Promise<'file'|'dir'|null>;
   write(path:string,data:Uint8Array<ArrayBuffer>,expected:string|null):Promise<void>;
   mkdir(path:string):Promise<void>; remove(path:string,expected:string):Promise<void>; rmdir(path:string):Promise<void>
@@ -32,12 +32,15 @@ export function safePath(path:string) {
     !/^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$/i.test(p.split('.')[0]?.trimEnd()??'') &&
     !['__proto__','prototype','constructor'].includes(p));
 }
-export function exclusions(text:string) {
-  const rules=text.split(/\r?\n/).map(s=>s.trim()).filter(s=>s && !s.startsWith('#')).map(s=>{
+function exclusionPatterns(text:string) {
+  return text.split(/\r?\n/).map(s=>s.trim()).filter(s=>s && !s.startsWith('#')).map(s=>{
     const root=s.startsWith('/') || s.replace(/\/$/,'').includes('/');
     const pattern=s.replace(/^\/|\/$/g,'').split('').map(c=>c==='*'?'[^/]*':c==='?'?'[^/]':'\\^$.*+?()[]{}|'.includes(c)?'\\'+c:c).join('');
-    return new RegExp((root?'^':'(?:^|/)')+pattern+'(?:/|$)');
+    return (root?'^':'(?:^|/)')+pattern+'(?:/|$)';
   });
+}
+export function exclusions(text:string) {
+  const rules=exclusionPatterns(text).map(pattern=>new RegExp(pattern,'u'));
   return (path:string)=>rules.some(re=>re.test(path));
 }
 function known(e:Operation):Known {
@@ -48,20 +51,16 @@ export function conflictPath(path:string,id:string) {
   const dot=path.lastIndexOf('.'),pos=dot>path.lastIndexOf('/')+1?dot:path.length;
   return path.slice(0,pos)+' (conflict '+id+')'+path.slice(pos);
 }
-async function scan(files:Files,limit:number){
-  const listing=await files.list();
-  const rules=listing.some(e=>e.path==='.tesseraignore'&&!e.dir)?new TextDecoder().decode(await files.read('.tesseraignore')):'';
+export async function scan(files:Files,limit:number){
+  const rules=await files.kind('.tesseraignore')==='file'?new TextDecoder().decode(await files.read('.tesseraignore')):'';
+  const listing=await files.list(exclusionPatterns(rules));
   const excluded=exclusions(rules);
   const oversized=new Set(listing.filter(row=>!row.dir && row.size>limit).map(row=>row.path));
-  const ignoreWithRules=(text:string)=>{
-    const matches=exclusions(text);
-    return (path:string)=>matches(path)||oversized.has(path)||path.split('/').some(name=>
-      /^\.tessera-(?:recovery-|stage-|[0-9a-f-]{36}\.(?:tmp|bak)$)/i.test(name));
-  };
-  const ignore=ignoreWithRules(rules);
+  const ignore=(path:string)=>excluded(path)||oversized.has(path)||path.split('/').some(name=>
+    /^\.tessera-(?:recovery-|stage-|[0-9a-f-]{36}\.(?:tmp|bak)$)/i.test(name));
   const present=new Set(listing.map(e=>e.path));
   const skipped=listing.filter(row=>oversized.has(row.path) && !excluded(row.path)).length;
-  return {listing,rules,ignore,ignoreWithRules,present,skipped};
+  return {listing,rules,ignore,present,skipped};
 }
 export async function hasLocalChanges(files:Files,state:Pick<State,'known'|'outgoing'>,limit:number,signal?:AbortSignal){
   const {listing,ignore,present}=await scan(files,limit);
@@ -81,7 +80,7 @@ export async function hasLocalChanges(files:Files,state:Pick<State,'known'|'outg
 }
 export async function collect(files:Files,state:State,limit:number,full:boolean,
   send:(batch:readonly Transfer[])=>Promise<void>,save:()=>Promise<void>) {
-  const {listing,rules,ignore,ignoreWithRules,present,skipped:oversized}=await scan(files,limit);
+  const {listing,rules,ignore,present,skipped:oversized}=await scan(files,limit);
   let skipped=oversized;
   const outgoing=state.outgoing??={};
   const batch:Transfer[]=[];
@@ -140,7 +139,7 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
     await publish(row.path,row.dir?'dir':'file',row.dir?'':await digest(bytes),row.time,bytes);
   }
   await flush();
-  return {ignore,ignoreWithRules,skipped,rules};
+  return {ignore,skipped,rules};
 }
 export async function apply(files:Files,state:State,e:Operation,bytes:Uint8Array<ArrayBuffer>){
   if(!safePath(e.path))throw Error('unsupportedPath');
@@ -176,12 +175,12 @@ export async function apply(files:Files,state:State,e:Operation,bytes:Uint8Array
   }
   else if(e.op==='rmdir'){
     if(prev?.dir && prev.id===e.base){
-      const entries=await files.list();
-      if(entries.some(x=>x.path.startsWith(e.path+'/'))){
+      const present=await files.kind(e.path);
+      if(present==='dir'&&(await files.list(undefined,e.path)).some(x=>x.path.startsWith(e.path+'/'))){
         deferRemoval();
         return;
       }
-      if(entries.some(x=>x.path===e.path && x.dir))await files.rmdir(e.path);
+      if(present==='dir')await files.rmdir(e.path);
       state.known[e.path]=known(e);
     }
   }else if(e.op==='remove'){
@@ -216,7 +215,7 @@ export async function apply(files:Files,state:State,e:Operation,bytes:Uint8Array
         const actual=present==='file'?await digest(await files.read(e.path)):null;
         if(actual!==e.hash){
           if(fromDirectory && present==='dir'){
-            if((await files.list()).some(entry=>entry.path.startsWith(e.path+'/')))return 'deferred';
+            if((await files.list(undefined,e.path)).some(entry=>entry.path.startsWith(e.path+'/')))return 'deferred';
             await files.rmdir(e.path);
           }
           await files.write(e.path,bytes,fromDirectory?null:local?.hash??null);

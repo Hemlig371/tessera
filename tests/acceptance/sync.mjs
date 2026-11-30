@@ -30,6 +30,7 @@ async function device(name,oneShot){
   const dir=join(temp,name);await mkdir(dir);
   const ctx=await browser.newContext();const page=await ctx.newPage();const secrets=new Map();
   const reports=[];
+  const fetches=[];
   if(oneShot){
     secrets.set('mail-credentials',JSON.stringify({address:'test@mail.ru',password:'local-test-only'}));
     secrets.set('group-key',oneShot);
@@ -50,6 +51,7 @@ async function device(name,oneShot){
       return;
     }
     if(cmd==='sync_mail_fetch'){
+      fetches.push(arg.args.afterUid);
       if(tls)return tls.fetch(arg.args.afterUid,cutoff);
       const batch=messages.filter(m=>m.uid>arg.args.afterUid&&m.uid<=cutoff).slice(0,arg.args.limit);
       return {uidValidity:'1',lastFetchedUid:String(batch.at(-1)?.uid??arg.args.afterUid),messages:batch};
@@ -64,10 +66,17 @@ async function device(name,oneShot){
     }
     case 'list': {
       const rows=[];
-      for(const p of await readdir(dir,{recursive:true})){
-        const info=await stat(join(dir,p));
-        rows.push({path:p.replaceAll('\\','/'),dir:info.isDirectory(),size:info.size,time:Math.round(info.mtimeMs)});
+      const excluded=JSON.parse(arg.data??'[]').map(pattern=>new RegExp(pattern,'u'));
+      async function walk(prefix){
+        for(const name of await readdir(join(dir,prefix))){
+          const p=prefix+name;
+          if(excluded.some(pattern=>pattern.test(p)))continue;
+          const info=await stat(join(dir,p));
+          rows.push({path:p,dir:info.isDirectory(),size:info.size,time:Math.round(info.mtimeMs)});
+          if(!arg.path&&info.isDirectory())await walk(p+'/');
+        }
       }
+      await walk(arg.path?arg.path+'/':'');
       return rows;
     }
     case 'read': return (await readFile(path)).toString('base64');
@@ -89,7 +98,7 @@ async function device(name,oneShot){
     await page.getByLabel('Почтовый адрес').fill('test@mail.ru');
     await page.getByLabel('Пароль приложения').fill('local-test-only');
   }
-  return {dir,page,reports};
+  return {dir,page,reports,fetches};
 }
 async function syncStatus(d,timeout){
   await d.page.getByRole('button',{name:'Синхронизировать',exact:true}).click();
@@ -284,6 +293,7 @@ try{
     assert.match(await sync(bulk),/Почта приняла: 1000/);
     assert.equal(messages.length-beforeBulk,1);
     assert.match(await sync(bulkReceiver,120000),/Обновлено: 1000/);
+    assert.equal(bulkReceiver.fetches.length,new Set(bulkReceiver.fetches).size,'Each incoming page is fetched once');
     const received=await readdir(bulkReceiver.dir);
     assert.equal(received.length,1000);
     for(const name of received)assert.deepEqual(await readFile(join(bulkReceiver.dir,name)),text);

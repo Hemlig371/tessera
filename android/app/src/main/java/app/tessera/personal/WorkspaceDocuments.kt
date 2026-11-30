@@ -82,15 +82,18 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
         recover()
         if(op=="list") {
             val out=JSONArray()
+            val patterns=JSONArray(data ?: "[]")
+            val excluded=List(patterns.length()) { Regex(patterns.getString(it)) }
             fun visit(dir:Uri,prefix:String) {
                 for(e in children(dir)) {
                     if(internalName(e.name))continue
                     val p=prefix+e.name
+                    if(excluded.any { it.containsMatchIn(p) })continue
                     out.put(JSONObject().put("path",p).put("dir",e.dir).put("size",e.size).put("time",e.time))
-                    if(e.dir)visit(e.uri,"$p/")
+                    if(path.isEmpty() && e.dir)visit(e.uri,"$p/")
                 }
             }
-            visit(root,"")
+            if(path.isEmpty())visit(root,"") else visit(descend(parts(path),false),"$path/")
             return out
         }
         val names=parts(path)

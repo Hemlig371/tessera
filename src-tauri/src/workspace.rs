@@ -53,25 +53,30 @@ fn child(base:&Path,relative:&str)->Result<PathBuf,String>{
     }
     Ok(path)
 }
-fn walk(base:&Path,dir:&Path,out:&mut Vec<Value>)->Result<(),String>{
+fn recover_directory(dir:&Path)->Result<(),String>{
     for item in fs::read_dir(dir).map_err(failure)?{
         let item=item.map_err(failure)?;
         if item.file_name().to_string_lossy().starts_with(".tessera-recovery-") && item.file_type().map_err(failure)?.is_dir(){
             recover_archive(dir,&item.path())?;
         }
     }
+    Ok(())
+}
+fn walk(base:&Path,dir:&Path,out:&mut Vec<Value>,excluded:&regex::RegexSet,recurse:bool)->Result<(),String>{
+    recover_directory(dir)?;
     for item in fs::read_dir(dir).map_err(failure)?{
         let p=item.map_err(failure)?.path();
         if p.file_name().is_some_and(|name|internal_name(&name.to_string_lossy())){continue}
-        let m=fs::symlink_metadata(&p).map_err(failure)?;
-        if m.file_type().is_symlink(){return Err("unsupportedPath".into())}
         let relative=p.strip_prefix(base).map_err(failure)?.iter()
             .map(|part|part.to_str().ok_or("unsupportedPath")).collect::<Result<Vec<_>,_>>()?.join("/");
+        if excluded.is_match(&relative){continue}
+        let m=fs::symlink_metadata(&p).map_err(failure)?;
+        if m.file_type().is_symlink(){return Err("unsupportedPath".into())}
         // Keep unsupported local entries in the listing so an old journal never treats them as deleted.
         if relative.split('/').all(portable_name){child(base,&relative)?;}
         let ms=m.modified().map_err(failure)?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         out.push(json!({"path":relative,"dir":m.is_dir(),"size":m.len(),"time":ms}));
-        if m.is_dir(){walk(base,&p,out)?}
+        if recurse&&m.is_dir(){walk(base,&p,out,excluded,true)?}
     }
     Ok(())
 }
@@ -148,7 +153,15 @@ pub async fn workspace_io(app:tauri::AppHandle,op:String,path:String,data:Option
     tauri::async_runtime::spawn_blocking(move||{
         let base=root(&app)?;
         if op=="current"{return Ok(json!(base))}
-        if op=="list"{let mut out=Vec::new();walk(&base,&base,&mut out)?;return Ok(json!(out))}
+        if op=="list"{
+            let patterns:Vec<String>=data.as_deref().map(serde_json::from_str).transpose().map_err(failure)?.unwrap_or_default();
+            let excluded=regex::RegexSet::new(patterns).map_err(failure)?;
+            let mut out=Vec::new();
+            let dir=if path.is_empty(){base.clone()}else{child(&base,&path)?};
+            walk(&base,&dir,&mut out,&excluded,path.is_empty())?;
+            return Ok(json!(out));
+        }
+        if op=="kind"&&path==".tesseraignore"{recover_directory(&base)?;}
         let p=child(&base,&path)?;
         match op.as_str(){
             "kind"=>match fs::symlink_metadata(&p){
@@ -193,6 +206,20 @@ pub fn workspace_finish(app:tauri::AppHandle){app.exit(0);}
 mod recovery_tests{
     use super::*;
 
+    #[test]
+    fn scan_skips_excluded_subtrees_and_keeps_other_paths(){
+        let root=tempfile::tempdir().unwrap();
+        let canonical=root.path().canonicalize().unwrap();
+        let root=canonical.as_path();
+        fs::create_dir_all(root.join("cache/nested")).unwrap();
+        fs::write(root.join("cache/nested/hidden.txt"),b"skip").unwrap();
+        fs::write(root.join("keep.txt"),b"include").unwrap();
+        let mut listing=Vec::new();
+        let excluded=regex::RegexSet::new([r"(?:^|/)cache(?:/|$)"]).unwrap();
+        walk(root,root,&mut listing,&excluded,true).unwrap();
+        assert_eq!(listing.len(),1);
+        assert_eq!(listing[0]["path"],"keep.txt");
+    }
     #[test]
     fn rejects_platform_path_aliases(){
         let directory=tempfile::tempdir().unwrap();
@@ -245,7 +272,7 @@ mod recovery_tests{
         fs::write(archive.join("pending"),[]).unwrap();
         fs::write(archive.join("contents/fixture.txt"),b"saved").unwrap();
         let mut listing=Vec::new();
-        walk(&root,&root,&mut listing).unwrap();
+        walk(&root,&root,&mut listing,&regex::RegexSet::empty(),true).unwrap();
         assert_eq!(listing.len(),1);
         assert_eq!(listing[0]["path"],"fixture.txt");
         assert_eq!(fs::read(root.join("fixture.txt")).unwrap(),b"saved");

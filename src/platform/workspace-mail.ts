@@ -6,7 +6,7 @@ import {openPacket,type MailFormat} from '../core/mail-packet';
 
 type Account = ReturnType<typeof mailAccount>;
 export type Item = {uid:number;source:string;payload:string};
-type Page = {uidValidity:string;lastFetchedUid:string;messages:Item[]};
+export type Page = {uidValidity:string;lastFetchedUid:string;messages:Item[]};
 const android = registerPlugin<{
   send(args:object):Promise<void>; fetch(args:object):Promise<Page>
 }>('SyncMail');

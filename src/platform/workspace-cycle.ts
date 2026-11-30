@@ -1,10 +1,10 @@
-import {apply,applyDeferredRemovals,collect,digest,hasLocalChanges,safePath,type Packet,type State} from '../core/folder-sync';
+import {apply,applyDeferredRemovals,collect,digest,hasLocalChanges,safePath,scan,type Packet,type State} from '../core/folder-sync';
 import {parseSyncInvitation} from '../core/sync-pairing';
 import {currentMailFormat,importWorkspaceKey,mailFormats,type MailFormat} from '../core/mail-packet';
 import {partSizes,packetBytes,sendBatch} from '../core/mail-batch';
 import {mailAccount} from '../core/mail-account';
 import {files} from './folder-files';
-import {decryptMailItem,fetchWorkspacePage,sendWorkspacePacket,type Item} from './workspace-mail';
+import {decryptMailItem,fetchWorkspacePage,sendWorkspacePacket,type Item,type Page} from './workspace-mail';
 
 const encoder=new TextEncoder();
 const decoder=new TextDecoder();
@@ -26,6 +26,13 @@ function storeValue<T>(db:IDBDatabase,key:string,action:'get'|'put'|'delete',val
     const store=tx.objectStore('sync');
     const req=action==='get'?store.get(key):action==='delete'?store.delete(key):store.put(value,key);
     tx.oncomplete=()=>ok(req.result);tx.onabort=()=>fail(tx.error);
+  });
+}
+function clearMailCache(db:IDBDatabase,prefix:string):Promise<void>{
+  return new Promise((ok,fail)=>{
+    const tx=db.transaction('sync','readwrite');
+    tx.objectStore('sync').delete(IDBKeyRange.bound(prefix,prefix+'\uffff'));
+    tx.oncomplete=()=>ok();tx.onabort=()=>fail(tx.error);
   });
 }
 function validate(p:Packet,format:MailFormat){
@@ -78,7 +85,9 @@ export async function synchronize(folder:string,address:string,password:string,i
   const batchSource=[...formats.entries()].find(([,format])=>format===currentMailFormat)![0];
   const prefix=await journalKey(folder,address,fingerprint);
   const db=await openStore();
+  const mailCache=prefix+':mail-page:';
   try {
+    await clearMailCache(db,mailCache);
     const state:Journal=await storeValue<Journal|undefined>(db,prefix,'get')??{device:crypto.randomUUID(),known:{},seen:{},cursor:0,validity:null};
     const incomplete=state.incomplete??={};
     const waiting=state.waiting??={};
@@ -88,7 +97,7 @@ export async function synchronize(folder:string,address:string,password:string,i
     let sent=0;
     const applied={updated:0,removed:0,conflict:0};
     const record=(outcome:Awaited<ReturnType<typeof apply>>)=>{if(outcome&&outcome!=='deferred')applied[outcome]++;};
-    const {ignore:initialIgnore,ignoreWithRules,skipped,rules}=await collect(files,state,limit,full,async batch=>{
+    const {ignore:initialIgnore,skipped,rules}=await collect(files,state,limit,full,async batch=>{
       await sendBatch(key,batch,async wire=>{
         progress('Отправка пакета');
         await sendWorkspacePacket(account,batchSource,wire);
@@ -168,11 +177,14 @@ export async function synchronize(folder:string,address:string,password:string,i
     }
     // Discover incoming rules before materializing any other files from this mailbox snapshot.
     let scanned=state.cursor;
+    let cacheStart=scanned;
+    let cacheAvailable=true;
     for(;;){
       progress('Проверка входящих писем');
       const page=await fetchWorkspacePage(account,scanned);
       if(state.validity!==null&&state.validity!==page.uidValidity){
-        scanned=0;state.cursor=0;state.validity=page.uidValidity;await save();continue;
+        scanned=0;cacheStart=0;state.cursor=0;state.validity=page.uidValidity;
+        await clearMailCache(db,mailCache);await save();continue;
       }
       state.validity=page.uidValidity;
       for(const item of page.messages){
@@ -185,20 +197,31 @@ export async function synchronize(folder:string,address:string,password:string,i
       const next=Number(page.lastFetchedUid);
       if(!Number.isSafeInteger(next)||next<scanned)throw Error('invalidCursor');
       if(next===scanned)break;
+      if(cacheAvailable){
+        try{await storeValue(db,mailCache+scanned,'put',page);}
+        catch(error){
+          if(!(error instanceof DOMException)||error.name!=='QuotaExceededError')throw error;
+          cacheAvailable=false;
+        }
+      }
       scanned=next;
     }
     const updatedRules=await files.kind('.tesseraignore')==='file'?decoder.decode(await files.read('.tesseraignore')):'';
     if(updatedRules!==rules){
-      ignore=ignoreWithRules(updatedRules);
+      ignore=(await scan(files,limit)).ignore;
       state.policy=JSON.stringify([updatedRules,limit]);
       state.cursor=0;
       await save();
     }
     while(state.cursor<scanned){
-      const page=await fetchWorkspacePage(account,state.cursor);
+      const cursor=state.cursor;
+      const cached=await storeValue<Page|undefined>(db,mailCache+cursor,'get');
+      const page=cached??await fetchWorkspacePage(account,cursor);
+      // A changed ignore policy can rewind before the cached range.
+      const boundary=cursor<cacheStart?cacheStart:scanned;
       if(page.uidValidity!==state.validity)throw Error('mailboxChanged');
       for(const item of page.messages){
-        if(item.uid>scanned)continue;
+        if(item.uid>boundary)continue;
         const format=formats.get(item.source);
         if(format===undefined)continue;
         for(const packet of await readMessage(item,key,format)){
@@ -207,7 +230,8 @@ export async function synchronize(folder:string,address:string,password:string,i
       }
       const next=Number(page.lastFetchedUid);
       if(!Number.isSafeInteger(next)||next<=state.cursor)throw Error('invalidCursor');
-      state.cursor=Math.min(scanned,next);await save();
+      state.cursor=Math.min(boundary,next);await save();
+      if(cached)await storeValue(db,mailCache+cursor,'delete');
     }
     await applyDeferredRemovals(files,state,ignore,record,save);
     let appliedFromQueue:boolean;
@@ -227,5 +251,7 @@ export async function synchronize(folder:string,address:string,password:string,i
     return {sent,...applied,skipped:excluded,pending,
       deferred:Object.values(state.deferredRemovals??{}).filter(event=>!ignore(event.path)).length,
       waiting:Object.values(waiting).filter(entry=>!ignore(entry.path)&&entry.size<=limit).length};
-  }finally{db.close();}
+  }finally{
+    try{await clearMailCache(db,mailCache);}finally{db.close();}
+  }
 }

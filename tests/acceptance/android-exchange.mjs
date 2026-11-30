@@ -27,7 +27,7 @@ async function find(predicate,message){
   await waitFor(()=>node=nodes().find(predicate),message,12);
   return node;
 }
-const clickText=async text=>tap(await find(node=>label(node,text),'Cannot find '+text));
+const clickText=async text=>tap(await find(node=>label(node,text)&&attribute(node,'enabled')==='true','Cannot find '+text));
 async function input(index,value){
   const node=(await findInputs())[index];
   tap(node);
@@ -70,13 +70,21 @@ try{
   shell('mkdir','-p',folder);
   shell('am','start','-W',id+'/.MainActivity');
   await clickText('Выбрать папку');
+  await waitFor(()=>/mResumedActivity.*documentsui|topResumedActivity.*documentsui/i.test(
+    shell('dumpsys','activity','activities')),'Tessera did not open the Android folder picker');
   const documentLabel=node=>label(node,'Documents');
-  if(!nodes().some(documentLabel)){
-    tap(await find(node=>attribute(node,'content-desc')==='Show roots','Files navigation drawer unavailable'));
-    const model=shell('getprop','ro.product.model');
-    tap(await find(node=>[model,'Internal storage'].some(name=>label(node,name)),'Internal storage unavailable'));
+  const testFolder=node=>label(node,'TesseraAcceptance');
+  const drawer=node=>/^(Show roots|Open navigation drawer)$/i.test(attribute(node,'content-desc'));
+  const first=await find(node=>testFolder(node)||documentLabel(node)||drawer(node),
+    'System folder picker did not show a directory or navigation');
+  if(!testFolder(first)){
+    if(drawer(first)&&!nodes().some(documentLabel)){
+      tap(first);
+      const model=shell('getprop','ro.product.model');
+      tap(await find(node=>[model,'Internal storage'].some(name=>label(node,name)),'Internal storage unavailable'));
+    }
+    tap(await find(documentLabel,'Documents folder unavailable'));
   }
-  tap(await find(documentLabel,'Documents folder unavailable'));
   await clickText('TesseraAcceptance');
   tap(await find(node=>attribute(node,'resource-id').endsWith(':id/action_menu_select')||
     ['Use this folder','USE THIS FOLDER'].some(text=>label(node,text)),'Folder selection button unavailable'));

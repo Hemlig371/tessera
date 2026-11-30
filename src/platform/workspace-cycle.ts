@@ -2,9 +2,9 @@ import {apply,applyDeferredRemovals,collect,digest,hasLocalChanges,safePath,scan
 import {parseSyncInvitation} from '../core/sync-pairing';
 import {currentMailFormat,importWorkspaceKey,mailFormats,type MailFormat} from '../core/mail-packet';
 import {partSizes,packetBytes,sendBatch} from '../core/mail-batch';
-import {mailAccount} from '../core/mail-account';
+import type {MailAccount} from '../core/mail-account';
 import {files} from './folder-files';
-import {decryptMailItem,fetchWorkspacePage,sendWorkspacePacket,type Item,type Page} from './workspace-mail';
+import {decryptMailItem,fetchWorkspacePage,sendWorkspacePacket,serverMailLimit,type Item,type Page} from './workspace-mail';
 
 const encoder=new TextEncoder();
 const decoder=new TextDecoder();
@@ -37,27 +37,28 @@ function clearMailCache(db:IDBDatabase,prefix:string):Promise<void>{
 }
 function validate(p:Packet,format:MailFormat){
   const e=p?.event;
-  const size=partSizes[format];
+  const size=p?.partSize??partSizes[format];
   if(!e||!uuid.test(e.id)||!uuid.test(e.device)||typeof e.path!=='string'||!['file','dir','remove','rmdir'].includes(e.op)||
     (e.base!==null&&!uuid.test(e.base))||!Number.isSafeInteger(e.time)||!Number.isSafeInteger(e.size)||e.size<0||e.size>maxSize||
     (e.supersedes!==undefined&&(e.op!=='file'||!Array.isArray(e.supersedes)||e.supersedes.some(id=>
       typeof id!=='string'||!uuid.test(id)||id===e.id||id===e.base)))||
     (e.op==='file'?!/^[0-9a-f]{64}$/.test(e.hash):e.size!==0)||
+    (p.partSize!==undefined&&(format<5||p.count===1||!Number.isInteger(size)||size<1024||size>partSizes[format]))||
     ((format===2||p.count!==1)&&p.count!==Math.max(1,Math.ceil(e.size/size)))||
     !Number.isInteger(p.part)||p.part<0||p.part>=p.count||typeof p.body!=='string')throw Error('invalidPacket');
 }
 function workspaceSource(fingerprint:string){
   return [fingerprint.slice(0,8),fingerprint.slice(8,12),fingerprint.slice(12,16),fingerprint.slice(16,20),fingerprint.slice(20,32)].join('-');
 }
-function transferKey(id:string,format:MailFormat){
+function transferKey(id:string,format:MailFormat,partSize?:number){
   if(format===2)return id;
-  return id+(format===3?':batch':':batch-v'+format);
+  return id+(format===3?':batch':':batch-v'+format)+(partSize===undefined?'':':'+partSize);
 }
-function journalKey(folder:string,address:string,fingerprint:string){
-  return digest(encoder.encode(JSON.stringify([folder,address.trim().toLowerCase(),fingerprint])));
+function journalKey(folder:string,account:MailAccount,fingerprint:string){
+  return digest(encoder.encode(JSON.stringify([folder,account.address.toLowerCase(),fingerprint,...(account.mailboxId?[account.mailboxId]:[])])));
 }
-export async function checkLocalWorkspace(folder:string,address:string,invitation:string,limit:number,signal?:AbortSignal){
-  const prefix=await journalKey(folder,address,await digest(parseSyncInvitation(invitation)));
+export async function checkLocalWorkspace(folder:string,account:MailAccount,invitation:string,limit:number,signal?:AbortSignal){
+  const prefix=await journalKey(folder,account,await digest(parseSyncInvitation(invitation)));
   const db=await openStore();
   try{
     const state=await storeValue<Journal|undefined>(db,prefix,'get');
@@ -72,18 +73,17 @@ async function readMessage(item:Item,key:CryptoKey,format:MailFormat):Promise<Pa
   if(format<5&&packets.length>1&&packets.some(packet=>packet.count!==1))throw Error('invalidPacket');
   return packets;
 }
-export async function synchronize(folder:string,address:string,password:string,invitation:string,limit:number,full:boolean,
+export async function synchronize(folder:string,account:MailAccount,invitation:string,limit:number,mailLimit:number,full:boolean,
   progress:(s:string)=>void){
-  const raw=parseSyncInvitation(invitation), key=await importWorkspaceKey(raw), account=mailAccount(address,password);
+  const raw=parseSyncInvitation(invitation), key=await importWorkspaceKey(raw);
   const fingerprint=await digest(raw);
-  // Old clients can continue reading legacy mail without trying to parse a newer batch.
   const formats=new Map<string,MailFormat>();
   for(const format of mailFormats){
     const source=workspaceSource(format===2?fingerprint:await digest(encoder.encode('tessera-batch-v'+format+':'+fingerprint)));
     formats.set(source,format);
   }
   const batchSource=[...formats.entries()].find(([,format])=>format===currentMailFormat)![0];
-  const prefix=await journalKey(folder,address,fingerprint);
+  const prefix=await journalKey(folder,account,fingerprint);
   const db=await openStore();
   const mailCache=prefix+':mail-page:';
   try {
@@ -97,11 +97,13 @@ export async function synchronize(folder:string,address:string,password:string,i
     let sent=0;
     const applied={updated:0,removed:0,conflict:0};
     const record=(outcome:Awaited<ReturnType<typeof apply>>)=>{if(outcome&&outcome!=='deferred')applied[outcome]++;};
+    let sendingLimit:number|undefined;
     const {ignore:initialIgnore,skipped,rules}=await collect(files,state,limit,full,async batch=>{
+      sendingLimit??=Math.min(mailLimit,(await serverMailLimit(account))??mailLimit);
       await sendBatch(key,batch,async wire=>{
         progress('Отправка пакета');
         await sendWorkspacePacket(account,batchSource,wire);
-      });
+      },sendingLimit);
       sent+=batch.length;
     },save);
     const policy=JSON.stringify([rules,limit]);
@@ -109,8 +111,8 @@ export async function synchronize(folder:string,address:string,password:string,i
     let ignore=initialIgnore;
     let excluded=skipped;
     function retireParts(id:string,stagedKeys:string[]){
-      for(const format of mailFormats){
-        const transfer=transferKey(id,format);
+      for(const transfer of Object.keys(incomplete)){
+        if(transfer!==id&&!transfer.startsWith(id+':'))continue;
         for(const part of incomplete[transfer]??[])stagedKeys.push(prefix+':'+transfer+':'+part);
         delete incomplete[transfer];
       }
@@ -121,10 +123,10 @@ export async function synchronize(folder:string,address:string,password:string,i
       const retired=obsolete[event.id];
       if(event.op==='file'&&retired?.path===event.path&&(!retired.device||retired.device===event.device))return;
       if(!safePath(event.path)||ignore(event.path)||event.size>limit){excluded++;return;}
-      const size=partSizes[format];
+      const size=packet.partSize??partSizes[format];
       let bytes=packetBytes(packet,size);
       if(packet.count>1){
-        const transfer=transferKey(event.id,format);
+        const transfer=transferKey(event.id,format,packet.partSize);
         const stage=prefix+':'+transfer+':';
         await storeValue(db,stage+packet.part,'put',item);
         const prior=incomplete[transfer];
@@ -136,7 +138,7 @@ export async function synchronize(folder:string,address:string,password:string,i
         for(let part=0;part<packet.count;part++){
           const saved=await storeValue<Item|undefined>(db,stage+part,'get');
           if(!saved)throw Error('missingStagedPart');
-          const block=(await readMessage(saved,key,format)).find(candidate=>candidate.event.id===event.id&&candidate.part===part);
+          const block=(await readMessage(saved,key,format)).find(candidate=>candidate.event.id===event.id&&candidate.part===part&&candidate.partSize===packet.partSize);
           if(!block||block.part!==part||block.count!==packet.count||
             JSON.stringify(block.event)!==JSON.stringify(event))throw Error('invalidParts');
           bytes.set(packetBytes(block,size),part*size);
@@ -165,7 +167,7 @@ export async function synchronize(folder:string,address:string,password:string,i
           retireParts(id,stagedKeys);
         }
         const base=event.base;
-        if(base&&!state.seen[base]&&!waiting[base]&&mailFormats.some(format=>incomplete[transferKey(base,format)])){
+        if(base&&!state.seen[base]&&!waiting[base]&&Object.keys(incomplete).some(transfer=>transfer===base||transfer.startsWith(base+':'))){
           obsolete[base]={path:event.path};
           retireParts(base,stagedKeys);
         }

@@ -1,7 +1,7 @@
 import {useEffect,useEffectEvent,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {b64} from './core/folder-sync';
-import {mailAccount} from './core/mail-account';
+import {defaultMailLimit,defaultMailSettings,mailAccount,mailLimitOptions,type MailSettings,type Provider} from './core/mail-account';
 import {parseSyncInvitation} from './core/sync-pairing';
 import {chooseFolder,currentFolder,finishWorkspace,withWorkspaceLock} from './platform/folder-files';
 import {syncSecretStore} from './platform/sync-secrets';
@@ -12,7 +12,15 @@ import './ui/workspace.css';
 function App(){
   const [folder,setFolder]=useState(''),[address,setAddress]=useState(''),[password,setPassword]=useState('');
   const [key,setKey]=useState(''),[show,setShow]=useState(false),[settings,setSettings]=useState(true);
-  const [limit,setLimit]=useState(Number(localStorage.getItem('limit')||16));
+  const [limit,setLimit]=useState(Number(localStorage.getItem('limit')||10));
+  const [connection,setConnection]=useState(defaultMailSettings);
+  const [mailLimit,setMailLimit]=useState(()=>{
+    const saved=Number(localStorage.getItem('mail-limit'));
+    return mailLimitOptions.find(value=>value===saved)??defaultMailLimit;
+  });
+  function updateConnection<K extends keyof MailSettings>(field:K,value:MailSettings[K]){
+    setConnection(previous=>({...previous,[field]:value}));
+  }
   const [status,setStatus]=useState(''),[busy,setBusy]=useState(false),[ready,setReady]=useState(false);
   const [localStatus,setLocalStatus]=useState('');
   const [quiet,setQuiet]=useState(false);
@@ -24,7 +32,7 @@ function App(){
       setFolder(await currentFolder().catch(()=>null)||'');
       const secure=syncSecretStore(), saved=await secure.load('mail-credentials');
       const invitation=await secure.load('group-key');
-      if(saved){const a=JSON.parse(saved);setAddress(a.address);setPassword(a.password);}
+      if(saved){const a=JSON.parse(saved);setAddress(a.address);setPassword(a.password);setConnection({...defaultMailSettings,...a.connection});}
       if(invitation)setKey(invitation);
       setSettings(!(saved && invitation));
     }catch{setStatus('Не удалось прочитать настройки устройства');}
@@ -33,13 +41,13 @@ function App(){
   useEffect(()=>{
     if(!ready||!folder||!address||!key||settings||busy||status||quiet)return;
     const controller=new AbortController();
-    checkLocalWorkspace(folder,address,key,limit*1024*1024,controller.signal).then(changed=>{
+    Promise.resolve().then(()=>checkLocalWorkspace(folder,mailAccount(address,password,connection),key,limit*1024*1024,controller.signal)).then(changed=>{
       if(!controller.signal.aborted)setLocalStatus(changed?'Есть локальные изменения':'Локальных изменений нет');
     }).catch(()=>{
       if(!controller.signal.aborted)setLocalStatus('Не удалось проверить локальную папку');
     });
     return ()=>controller.abort();
-  },[ready,folder,address,key,limit,settings,busy,status,quiet]);
+  },[ready,folder,address,password,connection,key,limit,settings,busy,status,quiet]);
   const runRequested=useEffectEvent(()=>{
     if(!ready)return;
     if(folder&&address&&password&&key){
@@ -69,14 +77,14 @@ function App(){
     let message:string;
     let close=false;
     try{
-      mailAccount(address,password);parseSyncInvitation(key);
+      const account=mailAccount(address,password,connection);parseSyncInvitation(key);
       if(!Number.isInteger(limit)||limit<1||limit>64)throw Error('limit');
       const result=await withWorkspaceLock(async()=>{
         if(await currentFolder()!==folder)throw Error('workspaceChanged');
         const secure=syncSecretStore();
-        await secure.store('mail-credentials',JSON.stringify({address,password}));await secure.store('group-key',key);
-        localStorage.setItem('limit',String(limit));setSettings(false);setShow(false);setStatus('Проверка рабочей папки');
-        return synchronize(folder,address,password,key,limit*1024*1024,full,setStatus);
+        await secure.store('mail-credentials',JSON.stringify({address,password,connection}));await secure.store('group-key',key);
+        localStorage.setItem('limit',String(limit));localStorage.setItem('mail-limit',String(mailLimit));setSettings(false);setShow(false);setStatus('Проверка рабочей папки');
+        return synchronize(folder,account,key,limit*1024*1024,mailLimit*1024*1024,full,setStatus);
       });
       const summary=['Почта приняла: '+result.sent,'Обновлено: '+result.updated,'Удалено: '+result.removed,'Конфликтов: '+result.conflict];
       if(result.skipped)summary.push('Пропущено: '+result.skipped);
@@ -107,6 +115,8 @@ function App(){
       else if(code==='imapFetchFailed')message='IMAP: не удалось загрузить письмо синхронизации.';
       else if(code==='invalidMailAddress')message='Проверьте формат почтового адреса.';
       else if(code==='unsupportedMailDomain')message='Этот почтовый домен не поддерживается. Используйте mail.ru, list.ru, yandex.ru или gmail.com.';
+      else if(code==='invalidMailServers')message='Проверьте адреса, порты и имя пользователя SMTP и IMAP.';
+      else if(code==='packetTooLarge')message='Пакет не помещается в лимит письма, который допускает почтовый сервер.';
       else if(code==='invalidMailPassword')message='Проверьте пароль приложения для почты.';
       else if(code==='invalidSyncInvitation')message='Проверьте ключ пространства.';
       else message='Обмен не завершён. Проверьте доступ к папке, ключ и настройки почты.';
@@ -130,10 +140,28 @@ function App(){
     <section><button onClick={()=>setSettings(!settings)}>Подключение</button>{settings&&<div className="fields">
     <label>Почтовый адрес<input type="email" value={address} onChange={e=>setAddress(e.target.value)}/></label>
     <label>Пароль приложения<input type="password" value={password} onChange={e=>setPassword(e.target.value)}/></label>
+    <label>Провайдер<select value={connection.provider} onChange={e=>updateConnection('provider',e.target.value as Provider)}>
+      <option value="auto">Авто</option><option value="mail">Mail.ru</option><option value="yandex">Яндекс</option>
+      <option value="gmail">Gmail</option><option value="other">Другой</option>
+    </select></label>
+    {connection.provider==='other'&&<>
+      <label>Имя пользователя<input value={connection.user} placeholder="Почтовый адрес" onChange={e=>updateConnection('user',e.target.value)}/></label>
+      <label>Сервер SMTP<input value={connection.smtpHost} onChange={e=>updateConnection('smtpHost',e.target.value)}/></label>
+      <label>Порт SMTP<input type="number" min="1" max="65535" value={connection.smtpPort} onChange={e=>updateConnection('smtpPort',Number(e.target.value))}/></label>
+      <label>Защита SMTP<select value={connection.smtpSecurity} onChange={e=>{
+        const smtpSecurity=e.target.value as MailSettings['smtpSecurity'];
+        setConnection(previous=>({...previous,smtpSecurity,smtpPort:previous.smtpPort===(previous.smtpSecurity==='tls'?465:587)?(smtpSecurity==='tls'?465:587):previous.smtpPort}));
+      }}><option value="tls">TLS</option><option value="starttls">STARTTLS</option></select></label>
+      <label>Сервер IMAP<input value={connection.imapHost} onChange={e=>updateConnection('imapHost',e.target.value)}/></label>
+      <label>Порт IMAP (TLS)<input type="number" min="1" max="65535" value={connection.imapPort} onChange={e=>updateConnection('imapPort',Number(e.target.value))}/></label>
+    </>}
     <label>Ключ пространства<input type={show?'text':'password'} value={key} onChange={e=>setKey(e.target.value)}/></label>
     <div>{!key&&<button onClick={()=>{setKey('tessera-workspace:1:'+b64(crypto.getRandomValues(new Uint8Array(32))));setShow(true);}}>Создать ключ</button>}
     {key&&<button onClick={()=>setShow(!show)}>{show?'Скрыть ключ':'Показать ключ'}</button>}</div>
     <label>Лимит файла, МиБ<input type="number" min="1" max="64" value={limit} onChange={e=>setLimit(Number(e.target.value))}/></label>
+    <label>Лимит письма, МиБ<select value={mailLimit} onChange={e=>setMailLimit(mailLimitOptions.find(value=>value===Number(e.target.value))??defaultMailLimit)}>
+      {mailLimitOptions.map(value=><option key={value} value={value}>{value}</option>)}
+    </select></label>
     <label className="toggle"><input type="checkbox" defaultChecked={localStorage.getItem('auto-close')==='yes'} onChange={e=>localStorage.setItem('auto-close',e.target.checked?'yes':'no')}/>Закрыть Tessera после успешного обмена</label>
     <button disabled={!folder||!key||!password||!address} onClick={()=>run(true)}>Отправить полный снимок</button></div>}</section>
     <button className="sync" disabled={!folder||!key||!password||!address} onClick={()=>run(false)}>Синхронизировать</button>

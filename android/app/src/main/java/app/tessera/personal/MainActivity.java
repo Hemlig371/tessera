@@ -13,8 +13,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(SyncLaunchPlugin.class);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE); // Hide sensitive previews in recent apps.
         super.onCreate(savedInstanceState);
-        // Capacitor 8 SystemBars CSS insets require edge-to-edge to be enabled.
-        // Allow the WebView to read the same status/navigation safe areas.
+        // Expose system bar insets to the WebView.
         if (!(this instanceof QuickSyncActivity)) EdgeToEdge.enable(this);
     }
 }

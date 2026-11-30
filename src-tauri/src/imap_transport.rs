@@ -12,7 +12,7 @@ use crate::sync_mail::Account;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const IO_TIMEOUT: Duration = Duration::from_secs(18);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(90);
-const RESPONSE_BUDGET: usize = 24 * 1024 * 1024;
+const RESPONSE_BUDGET: usize = 48 * 1024 * 1024;
 
 pub(super) struct BoundedStream<T> {
     stream: T,
@@ -48,7 +48,7 @@ impl<T: Write> Write for BoundedStream<T> {
     }
 }
 
-fn proxy_for(host: &str) -> Result<Option<url::Url>, &'static str> {
+fn proxy_for(host: &str, scheme: &str) -> Result<Option<url::Url>, &'static str> {
     let no_proxy = std::env::var("no_proxy")
         .or_else(|_| std::env::var("NO_PROXY"))
         .unwrap_or_default();
@@ -60,7 +60,8 @@ fn proxy_for(host: &str) -> Result<Option<url::Url>, &'static str> {
     }) {
         return Ok(None);
     }
-    let proxy = ["imaps_proxy", "IMAPS_PROXY", "all_proxy", "ALL_PROXY"]
+    let proxy_keys = [format!("{scheme}_proxy"), format!("{}_PROXY",scheme.to_ascii_uppercase()), "all_proxy".into(), "ALL_PROXY".into()];
+    let proxy = proxy_keys
         .iter()
         .filter_map(|key| std::env::var(key).ok())
         .find(|value| !value.is_empty());
@@ -75,8 +76,8 @@ fn proxy_for(host: &str) -> Result<Option<url::Url>, &'static str> {
     }).transpose()
 }
 
-fn tcp(account: &Account) -> Result<TcpStream, &'static str> {
-    let proxy = proxy_for(&account.host)?;
+pub(super) fn tcp(account: &Account, scheme: &str) -> Result<TcpStream, &'static str> {
+    let proxy = proxy_for(&account.host, scheme)?;
     let (host, port) = proxy.as_ref().map_or((account.host.as_str(), account.port), |proxy| {
         (proxy.host_str().unwrap(), proxy.port_or_known_default().unwrap_or(80))
     });
@@ -120,7 +121,7 @@ impl imap::Authenticator for Plain<'_> {
     }
 }
 
-pub(super) fn open(account: &Account) -> Result<Session<BoundedStream<TlsStream<TcpStream>>>, &'static str> {
+pub(super) fn tls(account: &Account, stream: TcpStream) -> Result<TlsStream<TcpStream>, &'static str> {
     let mut connector = TlsConnector::builder();
     connector.min_protocol_version(Some(Protocol::Tlsv12));
     let bundle = std::env::var_os("CURL_CA_BUNDLE").filter(|value| !value.is_empty());
@@ -143,8 +144,12 @@ pub(super) fn open(account: &Account) -> Result<Session<BoundedStream<TlsStream<
             return Err("mailTlsFailed");
         }
     }
-    let stream = connector.build().map_err(|_| "mailTlsFailed")?
-        .connect(&account.host, tcp(account)?).map_err(|_| "mailTlsFailed")?;
+    connector.build().map_err(|_| "mailTlsFailed")?
+        .connect(&account.host, stream).map_err(|_| "mailTlsFailed")
+}
+
+pub(super) fn open(account: &Account) -> Result<Session<BoundedStream<TlsStream<TcpStream>>>, &'static str> {
+    let stream = tls(account, tcp(account,"imaps")?)?;
     let mut stream = BoundedStream {
         stream,
         remaining: RESPONSE_BUDGET,

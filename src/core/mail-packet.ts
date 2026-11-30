@@ -4,7 +4,7 @@ const ivSize = 12;
 export const mailFormats = [2,3,4,5] as const;
 export type MailFormat = typeof mailFormats[number];
 export const currentMailFormat = 5;
-const limits = {2:512*1024,3:4*1024*1024,4:7*1024*1024,5:16*1024*1024};
+const limits = {2:512*1024,3:4*1024*1024,4:7*1024*1024,5:32*1024*1024};
 export const packetLimit = limits[currentMailFormat];
 
 export async function importWorkspaceKey(raw: Uint8Array<ArrayBuffer>) {

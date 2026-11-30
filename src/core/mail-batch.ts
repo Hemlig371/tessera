@@ -13,12 +13,12 @@ export function mailSize(wireBytes:number){
 }
 
 export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
-  send:(wire:Uint8Array<ArrayBuffer>)=>Promise<void>){
+  send:(wire:Uint8Array<ArrayBuffer>)=>Promise<void>,limit=mailSizeLimit){
   async function pack(packets:readonly Packet[]){
     const data=encoder.encode(JSON.stringify({packets}));
     if(data.length>packetLimit)return;
     const wire=await sealPacket(key,data);
-    if(mailSize(wire.length)<=mailSizeLimit)return wire;
+    if(mailSize(wire.length)<=limit)return wire;
   }
   async function sendGrouped(packets:readonly Packet[]){
     let start=0;
@@ -27,7 +27,6 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
       if(all){await send(all);return;}
       const first=await pack(packets.slice(start,start+1));
       if(!first)throw Error('packetTooLarge');
-      // Find a large ordered prefix that fits the final MIME budget.
       let wire=first,fit=start+1,oversized=packets.length;
       while(fit+1<oversized){
         const end=fit+Math.floor((oversized-fit)/2);
@@ -55,15 +54,19 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
     const metadataSize=encoder.encode(JSON.stringify(event)).length;
     if(4*Math.ceil(bytes.length/3)+metadataSize+96<=packetLimit){
       const whole={event,part:0,count:1,body:b64(bytes)};
-      if(bytes.length<=batchPartSize||await pack([whole])){
+      if((limit>=mailSizeLimit&&bytes.length<=batchPartSize)||await pack([whole])){
         await queue(whole,metadataSize);
         continue;
       }
     }
-    const count=Math.ceil(bytes.length/batchPartSize);
+    // Allow for both Base64 layers when a server advertises a smaller limit.
+    const room=limit-headerAllowance-2*metadataSize-1024;
+    const partSize=Math.min(batchPartSize,Math.floor(room*0.54));
+    if(partSize<1024)throw Error('packetTooLarge');
+    const count=Math.ceil(bytes.length/partSize);
     for(let part=0;part<count;part++){
-      const body=b64(bytes.subarray(part*batchPartSize,(part+1)*batchPartSize));
-      await queue({event,part,count,body},metadataSize);
+      const body=b64(bytes.subarray(part*partSize,(part+1)*partSize));
+      await queue({event,part,count,body,partSize},metadataSize);
     }
   }
   await sendGrouped(queued);

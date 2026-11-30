@@ -10,7 +10,6 @@ const native = registerPlugin<{
   remove(options:{name:SecretName}):Promise<void>;
 }>('SyncSecrets');
 
-/** Fail closed on unsupported platforms. Never substitute SQLite/localStorage. */
 export function syncSecretStore() {
   if (!nativeMailSyncSupported()) throw new AppError('secureStorageUnavailable');
   const desktop = Capacitor.getPlatform() !== 'android';

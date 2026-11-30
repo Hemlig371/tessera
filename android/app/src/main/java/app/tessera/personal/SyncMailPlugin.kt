@@ -15,12 +15,9 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import kotlin.concurrent.thread
 
-private const val MAX_OUTBOUND_MAIL=5*1024*1024
-private const val MAX_INBOUND_MAIL=6*1024*1024
+private const val MAX_OUTBOUND_MAIL=20*1024*1024
+private const val MAX_INBOUND_MAIL=22*1024*1024
 
-/** SMTP/IMAP over system-trusted implicit TLS. Only opaque encrypted bytes enter mail bodies.
- * Never deletes mail. Credentials are used only for the active connection and never logged.
- */
 @CapacitorPlugin(name = "SyncMail")
 class SyncMailPlugin : Plugin() {
     private data class Account(val host:String,val port:Int,val user:String,val password:String)
@@ -35,11 +32,11 @@ class SyncMailPlugin : Plugin() {
             throw IllegalArgumentException()
         return Account(host,port,user,password)
     }
-    private class Channel(private val socket:SSLSocket) : AutoCloseable {
+    private class Channel(private val socket:java.net.Socket) : AutoCloseable {
         val input=BufferedInputStream(socket.inputStream)
         private val out=BufferedOutputStream(socket.outputStream)
         fun send(value:String,flush:Boolean=true) {
-            out.write(value.toByteArray(Charsets.US_ASCII))
+            out.write(value.toByteArray(Charsets.UTF_8))
             if(flush)out.flush()
         }
         fun line(max:Int=16384):String {
@@ -66,10 +63,15 @@ class SyncMailPlugin : Plugin() {
         }
         override fun close()=socket.close()
     }
-    private fun connect(account:Account):Channel {
-        val plain=java.net.Socket()
-        plain.connect(InetSocketAddress(account.host,account.port),12000)
-        plain.soTimeout=18000
+    private fun tcp(account:Account):java.net.Socket {
+        val socket=java.net.Socket()
+        try {
+            socket.connect(InetSocketAddress(account.host,account.port),12000)
+            socket.soTimeout=18000
+            return socket
+        } catch(e:Exception){socket.close();throw e}
+    }
+    private fun secure(account:Account,plain:java.net.Socket):Channel {
         try {
             val factory=SSLSocketFactory.getDefault() as SSLSocketFactory
             val ssl=factory.createSocket(plain,account.host,account.port,true) as SSLSocket
@@ -80,6 +82,41 @@ class SyncMailPlugin : Plugin() {
             ssl.startHandshake()
             return Channel(ssl)
         } catch(e:Exception){plain.close();throw e}
+    }
+    private fun connect(account:Account)=secure(account,tcp(account))
+
+    private fun smtpConnect(account:Account,startTls:Boolean):Pair<Channel,String> {
+        val plain=tcp(account)
+        try {
+            if(startTls){
+                val channel=Channel(plain)
+                smtpResponse(channel,220)
+                channel.send("EHLO tessera.local\r\n")
+                smtpResponse(channel,250)
+                channel.send("STARTTLS\r\n")
+                smtpResponse(channel,220)
+            }
+            val channel=secure(account,plain)
+            if(!startTls)smtpResponse(channel,220)
+            channel.send("EHLO tessera.local\r\n")
+            return channel to smtpResponse(channel,250)
+        } catch(e:Exception){plain.close();throw e}
+    }
+    private val smtpSizeExtension=Regex("(?im)^250[- ]SIZE(?:[ \t]+(\\d+))?[ \t]*$")
+    private fun smtpStartTls(call:PluginCall):Boolean=when(call.getString("smtpSecurity")){
+        null,"tls"->false
+        "starttls"->true
+        else->throw IllegalArgumentException()
+    }
+    @PluginMethod fun smtpSize(call:PluginCall) {
+        launch(call) {
+            val (channel,hello)=smtpConnect(account(call,"smtp"),smtpStartTls(call))
+            channel.use {
+                val bytes=smtpSizeExtension.find(hello)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it>0 }
+                runCatching { it.send("QUIT\r\n") }
+                JSObject().apply { if(bytes!=null)put("bytes",bytes) }
+            }
+        }
     }
     private fun smtpResponse(channel:Channel,code:Int):String {
         val first=channel.line()
@@ -99,6 +136,7 @@ class SyncMailPlugin : Plugin() {
                 "4.2.2" in status || "5.2.2" in status -> "mailboxFull"
                 "5.3.4" in status -> "mailSizeRejected"
                 actual==452 || actual==552 -> "mailStorageOrSizeRejected"
+                actual in setOf(530,534,535) -> "smtpAuthenticationFailed"
                 else -> "mailTransportFailed"
             }
             throw IllegalStateException(failure)
@@ -125,8 +163,14 @@ class SyncMailPlugin : Plugin() {
         thread(name="tessera-sync-mail") {
             try { call.resolve(block()) }
             catch (error:Exception) {
-                val known=setOf("mailboxFull","mailSizeRejected","mailStorageOrSizeRejected")
-                call.reject(error.message?.takeIf { it in known } ?: "mailTransportFailed")
+                val known=setOf("mailboxFull","mailSizeRejected","mailStorageOrSizeRejected","smtpAuthenticationFailed")
+                val failure=when(error){
+                    is java.net.SocketTimeoutException -> "mailTimeout"
+                    is javax.net.ssl.SSLException -> "mailTlsFailed"
+                    is java.net.ConnectException,is java.net.UnknownHostException -> "mailConnectionFailed"
+                    else -> error.message?.takeIf { it in known } ?: "mailTransportFailed"
+                }
+                call.reject(failure)
             }
         }
     }
@@ -151,16 +195,23 @@ class SyncMailPlugin : Plugin() {
                 "X-Tessera-Id: $id\r\nX-Tessera-Offset: $offset\r\n\r\n"
             val mimeSize=headers.length+payload.length+2*((payload.length+75)/76)
             if(mimeSize>MAX_OUTBOUND_MAIL)throw IllegalStateException("mailSizeRejected")
-            connect(a).use { ch ->
-                smtpResponse(ch,220)
-                ch.send("EHLO tessera.local\r\n")
-                val hello=smtpResponse(ch,250)
-                val size=Regex("(?im)^250[- ]SIZE(?:[ \\t]+(\\d+))?[ \\t]*$").find(hello)
+            val (channel,hello)=smtpConnect(a,smtpStartTls(call))
+            channel.use { ch ->
+                val size=smtpSizeExtension.find(hello)
                 val maximum=size?.groupValues?.get(1)?.toLongOrNull()
                 if(maximum!=null && maximum>0 && mimeSize.toLong()>maximum)throw IllegalStateException("mailSizeRejected")
-                ch.send("AUTH PLAIN "+Base64.encodeToString(
-                    ("\u0000"+a.user+"\u0000"+a.password).toByteArray(Charsets.UTF_8),Base64.NO_WRAP)+"\r\n")
-                smtpResponse(ch,235)
+                val authentication=hello.lineSequence().map { it.drop(4) }
+                  .firstOrNull { it.startsWith("AUTH ",true)||it.startsWith("AUTH=",true) }
+                  ?.drop(5)?.uppercase()?.split(' ').orEmpty()
+                if("PLAIN" !in authentication && "LOGIN" in authentication){
+                    ch.send("AUTH LOGIN\r\n");smtpResponse(ch,334)
+                    ch.send(Base64.encodeToString(a.user.toByteArray(Charsets.UTF_8),Base64.NO_WRAP)+"\r\n");smtpResponse(ch,334)
+                    ch.send(Base64.encodeToString(a.password.toByteArray(Charsets.UTF_8),Base64.NO_WRAP)+"\r\n");smtpResponse(ch,235)
+                }else{
+                    ch.send("AUTH PLAIN "+Base64.encodeToString(
+                        ("\u0000"+a.user+"\u0000"+a.password).toByteArray(Charsets.UTF_8),Base64.NO_WRAP)+"\r\n")
+                    smtpResponse(ch,235)
+                }
                 val declaredSize=if(size!=null)" SIZE=$mimeSize" else ""
                 ch.send("MAIL FROM:<$address>$declaredSize\r\n");smtpResponse(ch,250)
                 ch.send("RCPT TO:<$address>\r\n");smtpResponse(ch,250)
@@ -176,17 +227,16 @@ class SyncMailPlugin : Plugin() {
     @PluginMethod fun fetch(call:PluginCall) {
         launch(call) {
             val a=account(call,"imap")
-            val after=call.getInt("afterUid") ?: 0
+            val after=call.data.optLong("afterUid",0)
             val limit=call.getInt("limit") ?: 128
-            if(after<0 || limit !in 1..256) throw IllegalArgumentException()
+            if(after !in 0L..4_294_967_295L || limit !in 1..16) throw IllegalArgumentException()
             var validity=0L
             var uidNext=0L
             val messages=JSArray()
-            var lastFetchedUid=after.toLong()
+            var lastFetchedUid=after
             connect(a).use { ch ->
                 if(!ch.line().startsWith("* OK",ignoreCase=true)) throw IllegalStateException()
-                // AUTHENTICATE PLAIN preferred. Some IMAP providers (including GreenMail)
-                // do not implement SASL PLAIN: LOGIN fallback is allowed ONLY over verified TLS.
+                // LOGIN fallback uses the authenticated TLS connection.
                 ch.send("a01 AUTHENTICATE PLAIN\r\n")
                 val challenge=ch.line()
                 if(challenge.startsWith("+")) {
@@ -212,7 +262,7 @@ class SyncMailPlugin : Plugin() {
                 }
                 if(validity<=0 || uidNext<=0) throw IllegalStateException("mailRejected")
                 val found=ArrayList<Long>()
-                val start=after.toLong()+1
+                val start=after+1
                 val end=minOf(uidNext-1,start+511)
                 if(start<=end) imap(ch,"a03","UID SEARCH UID $start:$end HEADER X-Tessera-Wire 2") { line,_ ->
                     if(line.startsWith("* SEARCH",true)) {

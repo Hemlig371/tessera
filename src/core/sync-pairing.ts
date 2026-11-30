@@ -1,4 +1,3 @@
-// Invitations are shared directly between trusted devices.
 export function parseSyncInvitation(value: string): Uint8Array<ArrayBuffer> {
   const prefix = 'tessera-workspace:1:';
   if (!value.startsWith(prefix)) throw new Error('invalidSyncInvitation');

@@ -14,7 +14,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** Secrets are encrypted with a non-exportable Android Keystore key, never put in SQLite. */
+// Bind stored secrets to a non-exportable Android Keystore key.
 @CapacitorPlugin(name = "SyncSecrets")
 class SyncSecretsPlugin : Plugin() {
     private val alias = "tessera.workspace.secrets.v1"

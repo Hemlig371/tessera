@@ -24,6 +24,7 @@ const tls=process.env.TESSERA_TEST_CA?tlsMail(temp,process.env.TESSERA_TEST_CA):
 const messages=[];
 let cutoff=Infinity;
 let sendFailure;
+let advertisedSize=null;
 let failAfter=Infinity;
 let interrupted;
 async function device(name,oneShot){
@@ -31,6 +32,7 @@ async function device(name,oneShot){
   const ctx=await browser.newContext();const page=await ctx.newPage();const secrets=new Map();
   const reports=[];
   const fetches=[];
+  const smtpProfiles=[];
   if(oneShot){
     secrets.set('mail-credentials',JSON.stringify({address:'test@mail.ru',password:'local-test-only'}));
     secrets.set('group-key',oneShot);
@@ -42,8 +44,14 @@ async function device(name,oneShot){
     if(cmd==='workspace_choose')return dir;
     if(cmd==='sync_secret_load')return secrets.get(arg.name)||null;
     if(cmd==='sync_secret_store'){secrets.set(arg.name,arg.value);return;}
+    if(cmd==='sync_mail_smtp_size'){
+      const {smtpHost,smtpPort,smtpSecurity,user}=arg.args;
+      smtpProfiles.push({smtpHost,smtpPort,smtpSecurity,user});
+      return advertisedSize;
+    }
     if(cmd==='sync_mail_send'){
       const message={uid:messages.length+1,source:arg.args.source,payload:arg.args.payload};
+      if(advertisedSize)assert.ok(message.payload.length+2*Math.ceil(message.payload.length/76)+4096<=advertisedSize);
       if(sendFailure)throw Error(sendFailure);
       if(failAfter--===0){interrupted=message;throw Error('simulated SMTP interruption');}
       if(tls)await tls.send(arg.args);
@@ -98,7 +106,7 @@ async function device(name,oneShot){
     await page.getByLabel('Почтовый адрес').fill('test@mail.ru');
     await page.getByLabel('Пароль приложения').fill('local-test-only');
   }
-  return {dir,page,reports,fetches};
+  return {dir,page,reports,fetches,smtpProfiles};
 }
 async function syncStatus(d,timeout){
   await d.page.getByRole('button',{name:'Синхронизировать',exact:true}).click();
@@ -301,6 +309,39 @@ try{
     for(const name of received)assert.deepEqual(await readFile(join(bulkReceiver.dir,name)),text);
     messages.push({...messages.at(-1),uid:messages.length+1});
     assert.match(await sync(bulkReceiver),/Обновлено: 0/);
+
+    const custom=await device('custom-transport');
+    const customReceiver=await device('custom-receiver');
+    await custom.page.getByLabel('Провайдер').selectOption('other');
+    await custom.page.getByLabel('Имя пользователя').fill('fixture-user');
+    await custom.page.getByLabel('Сервер SMTP').fill('smtp.example.test');
+    await custom.page.getByLabel('Защита SMTP').selectOption('starttls');
+    assert.equal(await custom.page.getByLabel('Порт SMTP').inputValue(),'587');
+    await custom.page.getByLabel('Сервер IMAP').fill('imap.example.test');
+    await custom.page.getByLabel('Лимит письма, МиБ').selectOption('20');
+    await custom.page.getByRole('button',{name:'Создать ключ'}).click();
+    await customReceiver.page.getByLabel('Ключ пространства').fill(await custom.page.getByLabel('Ключ пространства').inputValue());
+    const manualData=randomBytes(6_700_000);
+    await writeFile(join(custom.dir,'manual.bin'),manualData);
+    const beforeCustom=messages.length;
+    assert.match(await sync(custom),/Почта приняла: 1/);
+    assert.equal(messages.length-beforeCustom,1);
+    assert.deepEqual(custom.smtpProfiles.at(-1),{smtpHost:'smtp.example.test',smtpPort:587,smtpSecurity:'starttls',user:'fixture-user'});
+    assert.ok(messages.at(-1).payload.length>5*1024*1024);
+    assert.match(await sync(customReceiver),/Обновлено: 1/);
+    assert.deepEqual(await readFile(join(customReceiver.dir,'manual.bin')),manualData);
+    await custom.page.reload();
+    await custom.page.getByRole('button',{name:'Подключение'}).click();
+    assert.equal(await custom.page.getByLabel('Провайдер').inputValue(),'other');
+    assert.equal(await custom.page.getByLabel('Лимит письма, МиБ').inputValue(),'20');
+    advertisedSize=2*1024*1024;
+    const beforeLimited=messages.length;
+    await writeFile(join(custom.dir,'limited.bin'),manualData.subarray(0,3_000_000));
+    assert.match(await sync(custom),/Почта приняла: 1/);
+    assert.ok(messages.length-beforeLimited>=2);
+    advertisedSize=null;
+    assert.match(await sync(customReceiver),/Обновлено: 1/);
+    assert.deepEqual(await readFile(join(customReceiver.dir,'limited.bin')),manualData.subarray(0,3_000_000));
 
     const compact=await device('compact-snapshot');
     const compactReceiver=await device('compact-receiver');

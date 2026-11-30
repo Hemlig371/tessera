@@ -33,6 +33,13 @@ export function createMailboxCertificate(dir){
   const root=join(dir,'authority.p12'), csr=join(dir,'server.csr'), signed=join(dir,'server.pem');
   const names='SAN=dns:localhost,ip:127.0.0.1,dns:smtp.mail.ru,dns:imap.mail.ru';
   const keytool=(...args)=>execFileSync('keytool',[...args,'-storepass','changeit'],{stdio:'ignore'});
+  if(process.platform==='win32'){
+    // Use a directly trusted endpoint for the Windows curl fixture.
+    keytool('-genkeypair','-alias','server','-dname','CN=localhost','-keyalg','RSA','-keystore',store,
+      '-storetype','PKCS12','-ext',names,'-ext','BC=ca:true','-validity','2');
+    keytool('-exportcert','-rfc','-keystore',store,'-alias','server','-file',cert);
+    return {cert,store};
+  }
   keytool('-genkeypair','-alias','authority','-dname','CN=Tessera CI test authority',
     '-keyalg','RSA','-keysize','2048','-keystore',root,'-storetype','PKCS12',
     '-ext','BC:critical=ca:true','-ext','KU:critical=keyCertSign,cRLSign','-validity','2');

@@ -1,9 +1,9 @@
 use serde_json::{json,Value};
-use std::{io::Write,path::PathBuf,process::{Command,Stdio}};
+use std::{io::{Read,Write},path::PathBuf,process::{Command,Stdio}};
 use tauri::Manager;
 
-const MAX_OUTBOUND_MAIL:usize=5*1024*1024;
-pub(super) const MAX_INBOUND_MAIL:usize=6*1024*1024;
+const MAX_OUTBOUND_MAIL:usize=20*1024*1024;
+pub(super) const MAX_INBOUND_MAIL:usize=22*1024*1024;
 
 #[derive(Clone)]
 pub(super) struct Account {
@@ -29,9 +29,9 @@ fn curl_path()->PathBuf{PathBuf::from("/usr/bin/curl")}
 #[cfg(not(any(windows,target_os="macos")))]
 fn curl_path()->PathBuf{PathBuf::from("/usr/bin/false")}
 
-/** Trusted native curl TLS stack; credentials in stdin config ONLY, never process args/files/logs. */
+// Supply credentials through stdin to keep them out of process arguments.
 fn curl(a:&Account,scheme:&str,urlpath:&str,extra:&[&str])->Result<String,String>{
-    if !matches!(scheme,"smtps"|"imaps"){return Err("mailTransportFailed".into());}
+    if !matches!(scheme,"smtps"|"smtp"){return Err("mailTransportFailed".into());}
     let mut process=Command::new(curl_path());
     #[cfg(windows)]
     {
@@ -41,8 +41,7 @@ fn curl(a:&Account,scheme:&str,urlpath:&str,extra:&[&str])->Result<String,String
     }
     process.args(["--disable","--config","-","--silent","--fail","--tlsv1.2",
         "--connect-timeout","12","--max-time","90","--max-filesize",&MAX_INBOUND_MAIL.to_string(),
-        "--proto","=smtps,imaps"]);
-    if scheme=="smtps"{process.args(["--write-out","%{response_code}"]);}
+        "--proto","=smtps,smtp","--ssl-reqd","--write-out","%{response_code}"]);
     if let Some(bundle)=std::env::var_os("CURL_CA_BUNDLE").filter(|value|!value.is_empty()){
         // Schannel ignores curl's CA environment variable unless the bundle is passed explicitly.
         process.arg("--cacert").arg(bundle);
@@ -67,7 +66,7 @@ fn curl(a:&Account,scheme:&str,urlpath:&str,extra:&[&str])->Result<String,String
 }
 // Report only fixed categories. Mail server replies can contain personal data.
 fn transport_failure(scheme:&str,exit:Option<i32>,response:&[u8])->&'static str{
-    if scheme=="smtps"{
+    if matches!(scheme,"smtps"|"smtp"){
         match response{
             b"452"|b"552"=>return "mailStorageOrSizeRejected",
             b"530"|b"534"|b"535"=>return "smtpAuthenticationFailed",
@@ -75,14 +74,66 @@ fn transport_failure(scheme:&str,exit:Option<i32>,response:&[u8])->&'static str{
         }
     }
     match (scheme,exit){
-        ("smtps",Some(67))=>"smtpAuthenticationFailed",
+        ("smtps"|"smtp",Some(67))=>"smtpAuthenticationFailed",
         ("imaps",Some(67))=>"imapAuthenticationFailed",
         (_,Some(5|6|7))=>"mailConnectionFailed",
         (_,Some(28))=>"mailTimeout",
         (_,Some(35|51|58|59|60|77|83|90|91))=>"mailTlsFailed",
-        ("smtps",_)=>"smtpSendFailed",
+        ("smtps"|"smtp",_)=>"smtpSendFailed",
         _=>"imapFetchFailed",
     }
+}
+fn smtp_scheme(args:&Value)->Result<&'static str,String>{
+    match args.get("smtpSecurity").and_then(Value::as_str){
+        None|Some("tls")=>Ok("smtps"),
+        Some("starttls")=>Ok("smtp"),
+        _=>Err("mailTransportFailed".into()),
+    }
+}
+fn smtp_reply(stream:&mut impl Read,expected:&str)->Result<Option<u64>,String>{
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(18);
+    let mut size=None;
+    for _ in 0..64{
+        let mut line=Vec::new();
+        while !line.ends_with(b"\r\n"){
+            if line.len()>=4096{return Err("smtpSendFailed".into());}
+            if std::time::Instant::now()>=deadline{return Err("mailTimeout".into());}
+            let mut byte=[0];
+            stream.read_exact(&mut byte).map_err(|error|
+                if matches!(error.kind(),std::io::ErrorKind::TimedOut|std::io::ErrorKind::WouldBlock){"mailTimeout"}else{"smtpSendFailed"})?;
+            line.push(byte[0]);
+        }
+        let line=std::str::from_utf8(&line).map_err(|_|"smtpSendFailed")?;
+        let reply=line.strip_prefix(expected).ok_or("smtpSendFailed")?;
+        let mut words=reply.get(1..).unwrap_or_default().split_ascii_whitespace();
+        if words.next().is_some_and(|word|word.eq_ignore_ascii_case("SIZE")){
+            size=words.next().and_then(|word|word.parse::<u64>().ok()).filter(|size|*size>0);
+        }
+        if !reply.starts_with('-'){return Ok(size);}
+    }
+    Err("smtpSendFailed".into())
+}
+#[tauri::command]
+pub async fn sync_mail_smtp_size(args:Value)->Result<Option<u64>,String>{
+    tauri::async_runtime::spawn_blocking(move||smtp_size(&args)).await.map_err(|_|"mailTransportFailed")?
+}
+fn smtp_size(args:&Value)->Result<Option<u64>,String>{
+    let account=account(args,"smtp")?;
+    let scheme=smtp_scheme(args)?;
+    let mut stream=crate::imap_transport::tcp(&account,scheme)?;
+    if scheme=="smtp"{
+        smtp_reply(&mut stream,"220")?;
+        stream.write_all(b"EHLO tessera.local\r\n").map_err(|_|"smtpSendFailed")?;
+        smtp_reply(&mut stream,"250")?;
+        stream.write_all(b"STARTTLS\r\n").map_err(|_|"mailTlsFailed")?;
+        smtp_reply(&mut stream,"220").map_err(|_|"mailTlsFailed")?;
+    }
+    let mut tls=crate::imap_transport::tls(&account,stream)?;
+    if scheme=="smtps"{smtp_reply(&mut tls,"220")?;}
+    tls.write_all(b"EHLO tessera.local\r\n").map_err(|_|"smtpSendFailed")?;
+    let limit=smtp_reply(&mut tls,"250")?;
+    let _=tls.write_all(b"QUIT\r\n");
+    Ok(limit)
 }
 fn uuid(s:&str)->bool{
     s.len()==36&&s.bytes().enumerate().all(|(i,c)|if [8,13,18,23].contains(&i){c==b'-'}else{c.is_ascii_hexdigit()})
@@ -117,6 +168,7 @@ pub async fn sync_mail_send(app:tauri::AppHandle,args:Value)->Result<(),String>{
 }
 fn send(args:&Value,dir:PathBuf)->Result<(),String>{
         let a=account(args,"smtp")?;
+        let scheme=smtp_scheme(args)?;
         let addr=field(&args,"address",254)?;
         if !address(addr){return Err("mailTransportFailed".into());}
         let message=mime(&args)?;
@@ -132,7 +184,7 @@ fn send(args:&Value,dir:PathBuf)->Result<(),String>{
             #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
             opts.open(&file).map_err(|_|"mailTransportFailed")?.write_all(message.as_bytes())
                 .map_err(|_|"mailTransportFailed")?;
-            curl(&a,"smtps","",&["--mail-from",addr,"--mail-rcpt",addr,"--upload-file",
+            curl(&a,scheme,"",&["--mail-from",addr,"--mail-rcpt",addr,"--upload-file",
                 file.to_str().ok_or("mailTransportFailed")?])?;
             Ok::<(),String>(())
         })();
@@ -208,7 +260,8 @@ mod tests{
         let args=json!({"smtpHost":"localhost","smtpPort":3465,"imapHost":"localhost","imapPort":3993,
           "user":"sync","password":"ci-password","address":"sync@localhost","kind":"packet",
           "source":"12345678-1234-4123-8123-123456789abc","id":"87654321-4321-4433-8433-123456789abc",
-          "offset":-1,"payload":"QUJD".repeat(1_260_000),"afterUid":0,"limit":16});
+          "offset":-1,"payload":"QUJD".repeat(4_800_000),"afterUid":0,"limit":16});
+        smtp_size(&args).expect("SMTP SIZE probe");
         send(&args,dir.path().to_owned()).expect("SMTP self-delivery");
         for _ in 0..12 {
             let result=fetch(&args).expect("IMAP fetch");
@@ -216,6 +269,15 @@ mod tests{
             std::thread::sleep(std::time::Duration::from_millis(400));
         }
         panic!("Sent message missing in INBOX");
+    }
+    #[test]
+    fn smtp_size_is_read_from_multiline_ehlo(){
+        let mut reply=&b"250-mail fixture\r\n250-SIZE 10485760\r\n250 AUTH PLAIN\r\n"[..];
+        assert_eq!(smtp_reply(&mut reply,"250"),Ok(Some(10_485_760)));
+        let mut reply=&b"250 mail fixture\r\n"[..];
+        assert_eq!(smtp_reply(&mut reply,"250"),Ok(None));
+        let mut reply=&b"454 TLS unavailable\r\n"[..];
+        assert!(smtp_reply(&mut reply,"220").is_err());
     }
     #[test]fn bounded_uid_and_plaintext_rejection(){
         assert_eq!(transport_failure("smtps",Some(55),b"452"),"mailStorageOrSizeRejected");

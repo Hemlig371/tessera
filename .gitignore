@@ -20,3 +20,4 @@ android/app/src/main/assets/capacitor.plugins.json
 !.env.example
 windows-dev.*.log
 src-tauri/gen/
+/licenses/third-party.txt

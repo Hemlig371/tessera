@@ -22,6 +22,8 @@ npm test
 | `node tests/acceptance/sync.mjs` | Обмен между двумя профилями после сборки интерфейса |
 | `node tests/acceptance/mail-server.mjs` | Проверки через локальный GreenMail |
 
+Файл `licenses/third-party.txt` генерируется при установке npm-зависимостей и перед сборкой Tauri. При необходимости его можно обновить командой `npm run licenses`.
+
 Для двух последних команд установите Chromium через `npx playwright install chromium` или задайте `CHROMIUM_PATH`. Для GreenMail нужны Java, `keytool` и Cargo. В CI также проверяются установленные сборки и обмен Windows ↔ Android в обе стороны.
 
 Если Android CI останавливается на `uiautomator dump`, нужно проверить точную ошибку и этап, до которого дошёл тест. Сбой снятия интерфейса может произойти до проверки почтового обмена.

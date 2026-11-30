@@ -5,8 +5,7 @@ const config: CapacitorConfig = {
   android: { allowMixedContent: false },
   plugins: {
     CapacitorSQLite: { androidIsEncryption: false },
-    // Capacitor 8 supplies Android system/cutout insets as --safe-area-inset-*;
-    // avoid a second native padding layer that doubles Fold safe areas.
+    // Use CSS system bar and cutout insets without duplicate native padding.
     SystemBars: { insetsHandling: 'css', style: 'DEFAULT', hidden: false },
   },
 };

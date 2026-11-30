@@ -1,5 +1,5 @@
-// Drive the compiled application with two isolated browser profiles and real
-// temporary directories. Only OS dialogs, keychains and mail delivery are adapters.
+// Run the compiled app in isolated browser profiles with real directories.
+// Adapters replace OS dialogs, keychains and mail delivery.
 import {tlsMail} from './tls-mail.mjs';
 import {chromium} from 'playwright';
 import {mkdtemp,mkdir,writeFile,readFile,readdir,stat,rm,unlink,rmdir} from 'node:fs/promises';

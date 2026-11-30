@@ -15,14 +15,14 @@ android {
         versionName "1.1.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
-             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
-             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            // Exclude metadata and temporary files from packaged web assets.
+            // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
     signingConfigs {
         debug {
-            // Public development test key: stable CI updates, never a release signing identity.
+            // Public test key for CI updates; not used for release signing.
             storeFile file('tessera-debug.keystore')
             storeType 'PKCS12'
             storePassword 'android'
@@ -32,7 +32,7 @@ android {
     }
     buildTypes {
         debug {
-            // Only the dedicated instrumentation build includes acceptance JS.
+            // Acceptance JavaScript is included only in the instrumentation build.
             if (project.hasProperty('acceptance')) applicationIdSuffix '.acceptance'
             else if (project.hasProperty('qa')) {
                 applicationIdSuffix '.qa'

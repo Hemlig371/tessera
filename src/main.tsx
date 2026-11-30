@@ -91,6 +91,22 @@ function App(){
       else if(code==='syncInProgress')message='Синхронизация уже идёт.';
       else if(code==='mailSizeRejected')message='Письмо превышает допустимый размер.';
       else if(code==='mailStorageOrSizeRejected')message='Почтовый сервер отклонил письмо. Проверьте квоту ящика и ограничение размера письма.';
+      else if(code==='smtpAuthenticationFailed'||code==='imapAuthenticationFailed'){
+        setSettings(true);
+        message=code==='smtpAuthenticationFailed'
+          ?'Почтовый сервер отклонил вход для отправки (SMTP). Проверьте адрес, пароль приложения и доступ почтовых клиентов.'
+          :'Почтовый сервер отклонил вход для получения (IMAP). Проверьте адрес, пароль приложения и доступ по IMAP.';
+      }
+      else if(code==='mailConnectionFailed')message='Не удалось подключиться к почтовому серверу. Проверьте интернет и настройки сети.';
+      else if(code==='mailTimeout')message='Почтовый сервер не ответил вовремя. Повторите обмен.';
+      else if(code==='mailTlsFailed')message='Не удалось установить защищённое соединение с почтовым сервером. Проверьте дату и время системы.';
+      else if(code==='mailClientUnavailable')message='Не удалось запустить системный почтовый транспорт.';
+      else if(code==='smtpSendFailed')message='Не удалось отправить письмо через SMTP. Проверьте, разрешена ли отправка из почтовых программ.';
+      else if(code==='imapFetchFailed')message='Не удалось прочитать входящие письма через IMAP. Проверьте доступ по IMAP.';
+      else if(code==='invalidMailAddress')message='Проверьте формат почтового адреса.';
+      else if(code==='unsupportedMailDomain')message='Этот почтовый домен не поддерживается. Используйте mail.ru, list.ru, yandex.ru или gmail.com.';
+      else if(code==='invalidMailPassword')message='Проверьте пароль приложения для почты.';
+      else if(code==='invalidSyncInvitation')message='Проверьте ключ пространства.';
       else message='Обмен не завершён. Проверьте доступ к папке, ключ и настройки почты.';
     }
     try{

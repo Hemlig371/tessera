@@ -31,6 +31,12 @@ fn curl_path()->PathBuf{PathBuf::from("/usr/bin/false")}
 fn curl(a:&Account,scheme:&str,urlpath:&str,extra:&[&str])->Result<String,String>{
     if !matches!(scheme,"smtps"|"imaps"){return Err("mailTransportFailed".into());}
     let mut process=Command::new(curl_path());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW:u32=0x0800_0000;
+        process.creation_flags(CREATE_NO_WINDOW);
+    }
     process.args(["--disable","--config","-","--silent","--fail","--tlsv1.2",
         "--connect-timeout","12","--max-time","90","--max-filesize",&MAX_INBOUND_MAIL.to_string(),
         "--proto","=smtps,imaps"]);
@@ -45,22 +51,35 @@ fn curl(a:&Account,scheme:&str,urlpath:&str,extra:&[&str])->Result<String,String
     }
     process.args(extra);
     process.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child=process.spawn().map_err(|_|"mailTransportFailed")?;
+    let mut child=process.spawn().map_err(|_|"mailClientUnavailable")?;
     let cfg=format!("url = {}\nuser = {}\n",
         quoted(&format!("{scheme}://{}:{port}/{urlpath}",a.host,port=a.port)),
         quoted(&format!("{}:{}",a.user,a.password)));
     child.stdin.take().ok_or("mailTransportFailed")?.write_all(cfg.as_bytes()).map_err(|_|"mailTransportFailed")?;
     let output=child.wait_with_output().map_err(|_|"mailTransportFailed")?;
     if !output.status.success(){
-        return Err(if scheme=="smtps"{smtp_failure(&output.stdout)}else{"mailTransportFailed"}.into());
+        return Err(transport_failure(scheme,output.status.code(),&output.stdout).into());
     }
     if output.stdout.len()>MAX_INBOUND_MAIL{return Err("mailTransportFailed".into());}
     String::from_utf8(output.stdout).map_err(|_|"mailTransportFailed".into())
 }
-fn smtp_failure(code:&[u8])->&'static str{
-    match code{
-        b"452"|b"552"=>"mailStorageOrSizeRejected",
-        _=>"mailTransportFailed",
+// Report only fixed categories. Mail server replies can contain personal data.
+fn transport_failure(scheme:&str,exit:Option<i32>,response:&[u8])->&'static str{
+    if scheme=="smtps"{
+        match response{
+            b"452"|b"552"=>return "mailStorageOrSizeRejected",
+            b"530"|b"534"|b"535"=>return "smtpAuthenticationFailed",
+            _=>{}
+        }
+    }
+    match (scheme,exit){
+        ("smtps",Some(67))=>"smtpAuthenticationFailed",
+        ("imaps",Some(67))=>"imapAuthenticationFailed",
+        (_,Some(5|6|7))=>"mailConnectionFailed",
+        (_,Some(28))=>"mailTimeout",
+        (_,Some(35|51|58|59|60|77|83|90|91))=>"mailTlsFailed",
+        ("smtps",_)=>"smtpSendFailed",
+        _=>"imapFetchFailed",
     }
 }
 fn uuid(s:&str)->bool{
@@ -162,8 +181,8 @@ fn fetch(args:&Value)->Result<Value,String>{
         let limit=args.get("limit").and_then(Value::as_u64).filter(|x|*x>=1&&*x<=256)
             .ok_or("mailTransportFailed")? as usize;
         let status=curl(&a,"imaps","INBOX",&["--request","STATUS INBOX (UIDVALIDITY UIDNEXT)"])?;
-        let validity=number(&status,"UIDVALIDITY").filter(|x|*x>0).ok_or("mailTransportFailed")?;
-        let next=number(&status,"UIDNEXT").filter(|x|*x>0).ok_or("mailTransportFailed")?;
+        let validity=number(&status,"UIDVALIDITY").filter(|x|*x>0).ok_or("imapFetchFailed")?;
+        let next=number(&status,"UIDNEXT").filter(|x|*x>0).ok_or("imapFetchFailed")?;
         let start=after+1;
         let end=next.saturating_sub(1).min(start+511);
         let mut received=Vec::new();
@@ -201,9 +220,12 @@ mod tests{
         panic!("Sent message missing in INBOX");
     }
     #[test]fn bounded_uid_and_plaintext_rejection(){
-        assert_eq!(smtp_failure(b"452"),"mailStorageOrSizeRejected");
-        assert_eq!(smtp_failure(b"552"),"mailStorageOrSizeRejected");
-        assert_eq!(smtp_failure(b"535"),"mailTransportFailed");
+        assert_eq!(transport_failure("smtps",Some(55),b"452"),"mailStorageOrSizeRejected");
+        assert_eq!(transport_failure("smtps",Some(55),b"552"),"mailStorageOrSizeRejected");
+        assert_eq!(transport_failure("smtps",Some(55),b"535"),"smtpAuthenticationFailed");
+        assert_eq!(transport_failure("imaps",Some(67),b""),"imapAuthenticationFailed");
+        assert_eq!(transport_failure("smtps",Some(60),b"000"),"mailTlsFailed");
+        assert_eq!(transport_failure("smtps",Some(55),b"554"),"smtpSendFailed");
         assert_eq!(number("* STATUS INBOX (UIDVALIDITY 7 UIDNEXT 90)","UIDVALIDITY"),Some(7));
         assert_eq!(search_ids("* SEARCH 20 21 20 25\r\n",19,22),vec![20,21]);
         assert!(message(3,"Subject: private\r\n\r\nplaintext").is_none());

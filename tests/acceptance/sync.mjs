@@ -190,6 +190,8 @@ try{
 
   if(!tls){
     await writeFile(join(left.dir,'quota.txt'),'must retry');
+    sendFailure='smtpAuthenticationFailed';
+    assert.match(await syncStatus(left),/отклонил вход для отправки \(SMTP\)/);
     sendFailure='mailboxFull';
     assert.match(await syncStatus(left),/Почтовый ящик переполнен/);
     sendFailure=undefined;

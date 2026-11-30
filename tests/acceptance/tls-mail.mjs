@@ -2,16 +2,16 @@ import {execFileSync} from 'node:child_process';
 import {writeFile,unlink} from 'node:fs/promises';
 import {join} from 'node:path';
 export function tlsMail(dir,certificate) {
-  const run=(url,...args)=>execFileSync('curl',['--noproxy','*','--silent','--show-error','--fail','--cacert',certificate,'--user','sync:ci-password',url,...args],{encoding:'utf8',maxBuffer:6*1024*1024});
+  const run=(url,...args)=>execFileSync('curl',['--noproxy','*','--silent','--show-error','--fail','--cacert',certificate,'--user','browser:ci-password',url,...args],{encoding:'utf8',maxBuffer:6*1024*1024});
   const inbox='imaps://localhost:3993/INBOX';
   return {
     async send(args){
       const lines=args.payload.match(/.{1,76}/g);
-      const body=['From: sync@localhost','To: sync@localhost','Subject: Sync data','Content-Transfer-Encoding: base64',
+      const body=['From: browser@localhost','To: browser@localhost','Subject: Sync data','Content-Transfer-Encoding: base64',
         'X-Tessera-Wire: 2','X-Tessera-Source: '+args.source,'',...lines,''].join('\r\n');
       const path=join(dir,'outgoing.eml');
       await writeFile(path,body);
-      try{run('smtps://localhost:3465','--mail-from','sync@localhost','--mail-rcpt','sync@localhost','--upload-file',path);}
+      try{run('smtps://localhost:3465','--mail-from','browser@localhost','--mail-rcpt','browser@localhost','--upload-file',path);}
       finally{await unlink(path);}
     },
     fetch(after,cutoff){

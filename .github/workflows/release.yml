@@ -1,0 +1,56 @@
+name: Publish Workspace Release
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Successful Workspace Acceptance run ID
+        required: true
+        type: string
+      version:
+        description: Installer version, for example 1.0.0
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ACCEPTANCE_RUN: ${{ inputs.run }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Verify the green acceptance run
+        id: acceptance
+        run: |
+          [[ "$ACCEPTANCE_RUN" =~ ^[0-9]+$ && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          run=$(gh api "repos/$GH_REPO/actions/runs/$ACCEPTANCE_RUN")
+          jq -e '.status == "completed" and .conclusion == "success" and .path == ".github/workflows/desktop.yml" and .head_branch == "main"' <<< "$run"
+          echo "sha=$(jq -r .head_sha <<< "$run")" >> "$GITHUB_OUTPUT"
+      - name: Download the verified install bundles
+        run: |
+          gh run download "$ACCEPTANCE_RUN" -D bundles -n tessera-android-release -n tessera-windows -n tessera-macos
+          (cd bundles/tessera-android-release && sha256sum --check SHA256SUMS)
+          mkdir release
+          mv bundles/tessera-windows/nsis/*_"$VERSION"_x64-setup.exe "release/Tessera-$VERSION-Windows-x64.exe"
+          mv bundles/tessera-macos/dmg/*_"$VERSION"_aarch64.dmg "release/Tessera-$VERSION-macOS-arm64.dmg"
+          mv bundles/tessera-android-release/Tessera-Android.apk "release/Tessera-$VERSION-Android.apk"
+          mv bundles/tessera-android-release/signature.txt release/Android-signature.txt
+          (cd release && sha256sum *.apk *.dmg *.exe > SHA256SUMS && sha256sum --check SHA256SUMS)
+      - name: Publish on GitHub
+        env:
+          TESTED_COMMIT: ${{ steps.acceptance.outputs.sha }}
+        run: |
+          cat > notes.md <<NOTES
+          Tessera вручную синхронизирует папку на Android, Windows и macOS через общий почтовый ящик. Имена и содержимое файлов шифруются на устройстве.
+
+          Правила \`.tesseraignore\` применяются при обходе папки. Tessera пропускает содержимое исключённых каталогов. Входящие правила применяются до файлов. Уже полученные зашифрованные пакеты используются повторно в рамках одного обмена.
+
+          [Инструкция по настройке](https://github.com/$GH_REPO/blob/$TESTED_COMMIT/README.md) · [Сборка и сквозные проверки](https://github.com/$GH_REPO/actions/runs/$ACCEPTANCE_RUN)
+
+          Android APK имеет одноразовую подпись. Если Android сообщает о несовпадении сертификатов, сохраните ключ пространства и почтовые реквизиты перед удалением предыдущей сборки. Начните проверку на копии рабочей папки.
+          NOTES
+          gh release create "v$VERSION" release/* --target "$TESTED_COMMIT" --title "Tessera $VERSION" --notes-file notes.md

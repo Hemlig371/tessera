@@ -191,7 +191,7 @@ fn send(args:&Value,dir:PathBuf)->Result<(),String>{
         let _=std::fs::remove_file(&file);
         outcome
 }
-fn header<'a>(head:&'a str,key:&str)->Option<&'a str>{
+pub(super) fn header<'a>(head:&'a str,key:&str)->Option<&'a str>{
     head.lines().find_map(|line|line.split_once(':')
         .filter(|(name,_)|name.eq_ignore_ascii_case(key)).map(|(_,value)|value.trim()))
 }
@@ -236,10 +236,7 @@ fn fetch(args:&Value)->Result<Value,String>{
     let mut messages=Vec::new();
     let mut last=after;
     if start<=end{
-        let query=format!("UID {start}:{end} HEADER X-Tessera-Wire 2");
-        let mut found=session.uid_search(query).map_err(|e|crate::imap_transport::failure(e,"imapSearchFailed"))?
-            .into_iter().filter(|uid|(start..=end).contains(&u64::from(*uid))).collect::<Vec<_>>();
-        found.sort_unstable();
+        let found=crate::imap_transport::candidate_uids(&mut session,start as u32,end as u32)?;
         for uid in found.iter().take(limit){
             last=u64::from(*uid);
             if let Some(raw)=crate::imap_transport::body(&mut session,*uid)?{

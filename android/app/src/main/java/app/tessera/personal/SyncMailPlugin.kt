@@ -159,11 +159,34 @@ class SyncMailPlugin : Plugin() {
         }
         throw IllegalStateException("mailLimit")
     }
+    private fun header(head:String,name:String):String? =
+        head.lineSequence().firstOrNull { it.substringBefore(':').equals(name,true) }
+            ?.substringAfter(':')?.trim()
+
+    private fun fetchLiterals(channel:Channel,tag:String,range:String,section:String,consume:(Long,ByteArray)->Unit) {
+        val fetchLine=Regex("^\\* \\d+ FETCH \\(",RegexOption.IGNORE_CASE)
+        val uidField=Regex("\\bUID[ \\t]+(\\d+)\\b",RegexOption.IGNORE_CASE)
+        val bodyField=Regex("BODY\\["+Regex.escape(section)+"\\](?:[ \\t]+)",RegexOption.IGNORE_CASE)
+        val literal=Regex("\\{(\\d+)\\}$")
+        imap(channel,tag,"UID FETCH $range (UID BODY.PEEK[$section])") { line,ch ->
+            if(fetchLine.containsMatchIn(line) && bodyField.containsMatchIn(line)) {
+                val size=literal.find(line)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: throw IllegalStateException("imapFetchFailed")
+                val raw=ch.literal(size)
+                val tail=ch.line()
+                if(!tail.trimEnd().endsWith(")"))throw IllegalStateException("imapFetchFailed")
+                val uid=uidField.find(line)?.groupValues?.get(1)?.toLongOrNull()
+                    ?: uidField.find(tail)?.groupValues?.get(1)?.toLongOrNull()
+                    ?: throw IllegalStateException("imapFetchFailed")
+                consume(uid,raw)
+            }
+        }
+    }
     private fun launch(call:PluginCall,block:()->JSObject) {
         thread(name="tessera-sync-mail") {
             try { call.resolve(block()) }
             catch (error:Exception) {
-                val known=setOf("mailboxFull","mailSizeRejected","mailStorageOrSizeRejected","smtpAuthenticationFailed")
+                val known=setOf("mailboxFull","mailSizeRejected","mailStorageOrSizeRejected","smtpAuthenticationFailed","imapFetchFailed")
                 val failure=when(error){
                     is java.net.SocketTimeoutException -> "mailTimeout"
                     is javax.net.ssl.SSLException -> "mailTlsFailed"
@@ -228,7 +251,7 @@ class SyncMailPlugin : Plugin() {
         launch(call) {
             val a=account(call,"imap")
             val after=call.data.optLong("afterUid",0)
-            val limit=call.getInt("limit") ?: 128
+            val limit=call.getInt("limit") ?: 2
             if(after !in 0L..4_294_967_295L || limit !in 1..16) throw IllegalArgumentException()
             var validity=0L
             var uidNext=0L
@@ -261,41 +284,34 @@ class SyncMailPlugin : Plugin() {
                     if(next!=null) uidNext=next.groupValues[1].toLong()
                 }
                 if(validity<=0 || uidNext<=0) throw IllegalStateException("mailRejected")
-                val found=ArrayList<Long>()
+                val found=sortedSetOf<Long>()
                 val start=after+1
                 val end=minOf(uidNext-1,start+511)
-                if(start<=end) imap(ch,"a03","UID SEARCH UID $start:$end HEADER X-Tessera-Wire 2") { line,_ ->
-                    if(line.startsWith("* SEARCH",true)) {
-                        for(s in line.removePrefix("* SEARCH").trim().split(" "))
-                            s.toLongOrNull()?.let { if(it>after) found.add(it) }
-                    }
+                if(start<=end)fetchLiterals(ch,"a03","$start:$end","HEADER") { uid,raw ->
+                    if(uid in start..end && header(raw.toString(Charsets.UTF_8),"X-Tessera-Wire")=="2")found.add(uid)
                 }
-                for(uid in found.sorted().take(limit)) {
+                for(uid in found.take(limit)) {
                     lastFetchedUid=uid
-                    imap(ch,"a04","UID FETCH $uid (UID BODY.PEEK[])") { line,channel ->
-                        val literalSize=Regex("\\{(\\d+)\\}$").find(line)?.groupValues?.get(1)?.toIntOrNull()
-                        if(literalSize!=null) {
-                            val raw=channel.literal(literalSize)
+                    fetchLiterals(ch,"a04",uid.toString(),"") { actual,raw ->
+                        if(actual==uid){
                             val mime=raw.toString(Charsets.UTF_8)
-                            val split=mime.indexOf("\r\n\r\n")
-                            if(split>=0) {
-                                val head=mime.substring(0,split)
-                                if(head.contains("X-Tessera-Wire: 2",true)) {
-                                    fun field(name:String):String?=Regex("(?im)^"+Regex.escape(name)+": ([^\\r\\n]+)").find(head)?.groupValues?.get(1)?.trim()
-                                    val kind=field("X-Tessera-Kind")
-                                    val source=field("X-Tessera-Source")
-                                    val id=field("X-Tessera-Id")
-                                    val offset=field("X-Tessera-Offset")?.toIntOrNull()
-                                    val data=mime.substring(split+4).replace(Regex("\\s"),"")
+                            val separator=Regex("\r?\n\r?\n").find(mime)
+                            if(separator!=null){
+                                val head=mime.substring(0,separator.range.first)
+                                if(header(head,"X-Tessera-Wire")=="2"){
+                                    val kind=header(head,"X-Tessera-Kind")
+                                    val source=header(head,"X-Tessera-Source")
+                                    val id=header(head,"X-Tessera-Id")
+                                    val offset=header(head,"X-Tessera-Offset")?.toIntOrNull()
+                                    val data=mime.substring(separator.range.last+1).replace(Regex("\\s"),"")
                                     if(kind in setOf("packet","receipt","chunk") && source!=null && id!=null &&
                                         offset!=null && data.length<=MAX_OUTBOUND_MAIL &&
                                         data.matches(Regex("[A-Za-z0-9+/=]+"))) {
-                                        val row=JSObject().put("uid",uid).put("kind",kind)
-                                            .put("source",source).put("id",id).put("offset",offset).put("payload",data)
-                                        messages.put(row)
-                                    }
-                                }
-                            }
+                                        messages.put(JSObject().put("uid",uid).put("kind",kind)
+                                            .put("source",source).put("id",id).put("offset",offset).put("payload",data))
+                                    }else throw IllegalStateException("imapFetchFailed")
+                                }else throw IllegalStateException("imapFetchFailed")
+                            }else throw IllegalStateException("imapFetchFailed")
                         }
                     }
                 }

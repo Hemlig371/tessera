@@ -10,7 +10,7 @@ const encoder=new TextEncoder();
 const decoder=new TextDecoder();
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const maxSize=64*1024*1024;
-type Journal=State & {cursor:number;validity:string|null;policy?:string;incomplete?:Record<string,number[]>;
+type Journal=State & {cursor:number;validity:string|null;policy?:string;headerScan?:boolean;incomplete?:Record<string,number[]>;
   waiting?:Record<string,{format:MailFormat;path:string;size:number}>;
   obsolete?:Record<string,{path:string;device?:string}>};
 async function openStore(){
@@ -93,6 +93,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
     const waiting=state.waiting??={};
     const obsolete=state.obsolete??={};
     const save=()=>storeValue<void>(db,prefix,'put',state);
+    if(!state.headerScan){state.cursor=0;state.headerScan=true;}
     await save();
     let sent=0;
     const applied={updated:0,removed:0,conflict:0};

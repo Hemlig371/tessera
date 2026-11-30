@@ -76,7 +76,7 @@ export async function startMailbox(dir,curlPath='curl'){
   return {
     cert,server,
     uids(){
-      const result=curl('--request','UID SEARCH HEADER X-Tessera-Wire 2',inbox).toString('ascii');
+      const result=curl('--request','UID SEARCH ALL',inbox).toString('ascii');
       const search=/^\* SEARCH(?: ([\d ]+))?\r?$/m.exec(result);
       assert.ok(search,'Missing IMAP search response');
       return search[1]?.trim().split(/ +/)??[];

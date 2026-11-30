@@ -24,7 +24,6 @@ for (const path of [...new Set(result.stdout.trim().split(/\r?\n/))].filter(p =>
   for (const file of files) text += '\n' + await readFile(join(path, file), 'utf8') + '\n';
 }
 text += await readFile('scripts/native-notices.txt', 'utf8');
-await writeFile('THIRD_PARTY_NOTICES.txt', text);
-await mkdir('public', { recursive: true });
-await writeFile('public/THIRD_PARTY_NOTICES.txt', text);
+await mkdir('licenses', { recursive: true });
+await writeFile('licenses/third-party.txt', text);
 console.log('Production npm licenses verified and notices generated.');

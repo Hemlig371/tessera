@@ -39,7 +39,7 @@
       "icons/icon.ico"
     ],
     "resources": [
-      "../THIRD_PARTY_NOTICES.txt"
+      "../licenses/third-party.txt"
     ]
   }
 }

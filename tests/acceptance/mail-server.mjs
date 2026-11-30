@@ -3,12 +3,12 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {connect} from 'node:net';
+import {createMailboxCertificate} from './isolated-mailbox.mjs';
 const dir=await mkdtemp(join(tmpdir(),'tessera-mail-'));
-const store=join(dir,'server.p12'),cert=join(dir,'cert.pem'),jar=join(dir,'greenmail.jar');
+const jar=join(dir,'greenmail.jar');
 let server;
 try{
-  execFileSync('keytool',['-genkeypair','-alias','server','-dname','CN=localhost','-ext','SAN=dns:localhost,ip:127.0.0.1','-keyalg','RSA','-storetype','PKCS12','-keystore',store,'-storepass','changeit','-validity','2']);
-  execFileSync('keytool',['-exportcert','-rfc','-keystore',store,'-alias','server','-storepass','changeit','-file',cert]);
+  const {cert,store}=createMailboxCertificate(dir);
   const response=await fetch('https://repo.maven.apache.org/maven2/com/icegreen/greenmail-standalone/2.1.15/greenmail-standalone-2.1.15.jar');
   if(!response.ok)throw Error('Test server download failed');
   await writeFile(jar,new Uint8Array(await response.arrayBuffer()));

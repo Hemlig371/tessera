@@ -28,12 +28,28 @@ export async function stop(child){
   }
 }
 
+export function createMailboxCertificate(dir){
+  const cert=join(dir,'cert.pem'), store=join(dir,'server.p12');
+  const root=join(dir,'authority.p12'), csr=join(dir,'server.csr'), signed=join(dir,'server.pem');
+  const names='SAN=dns:localhost,ip:127.0.0.1,dns:smtp.mail.ru,dns:imap.mail.ru';
+  const keytool=(...args)=>execFileSync('keytool',[...args,'-storepass','changeit'],{stdio:'ignore'});
+  keytool('-genkeypair','-alias','authority','-dname','CN=Tessera CI test authority',
+    '-keyalg','RSA','-keysize','2048','-keystore',root,'-storetype','PKCS12',
+    '-ext','BC:critical=ca:true','-ext','KU:critical=keyCertSign,cRLSign','-validity','2');
+  keytool('-exportcert','-rfc','-keystore',root,'-alias','authority','-file',cert);
+  keytool('-genkeypair','-alias','server','-dname','CN=localhost','-keyalg','RSA','-keysize','2048',
+    '-keystore',store,'-storetype','PKCS12','-validity','2');
+  keytool('-certreq','-alias','server','-keystore',store,'-file',csr);
+  keytool('-gencert','-rfc','-alias','authority','-keystore',root,'-infile',csr,'-outfile',signed,
+    '-ext',names,'-ext','KU:critical=digitalSignature,keyEncipherment','-ext','EKU=serverAuth','-validity','2');
+  keytool('-importcert','-noprompt','-keystore',store,'-alias','authority','-file',cert);
+  keytool('-importcert','-noprompt','-keystore',store,'-alias','server','-file',signed);
+  return {cert,store};
+}
+
 export async function startMailbox(dir,curlPath='curl'){
-  const cert=join(dir,'cert.pem'),store=join(dir,'server.p12'),jar=join(dir,'greenmail.jar');
-  execFileSync('keytool',['-genkeypair','-alias','server','-dname','CN=localhost','-ext',
-    'SAN=dns:localhost,dns:smtp.mail.ru,dns:imap.mail.ru','-ext','bc=ca:true',
-    '-keyalg','RSA','-storetype','PKCS12','-keystore',store,'-storepass','changeit','-validity','2'],{stdio:'ignore'});
-  execFileSync('keytool',['-exportcert','-rfc','-keystore',store,'-alias','server','-storepass','changeit','-file',cert],{stdio:'ignore'});
+  const {cert,store}=createMailboxCertificate(dir);
+  const jar=join(dir,'greenmail.jar');
   const download=await fetch('https://repo.maven.apache.org/maven2/com/icegreen/greenmail-standalone/2.1.15/greenmail-standalone-2.1.15.jar');
   assert.ok(download.ok);
   await writeFile(jar,new Uint8Array(await download.arrayBuffer()));

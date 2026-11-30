@@ -3,10 +3,12 @@ use std::{io::Write,path::PathBuf,process::{Command,Stdio}};
 use tauri::Manager;
 
 const MAX_OUTBOUND_MAIL:usize=5*1024*1024;
-const MAX_INBOUND_MAIL:usize=6*1024*1024;
+pub(super) const MAX_INBOUND_MAIL:usize=6*1024*1024;
 
 #[derive(Clone)]
-struct Account {host:String,port:u16,user:String,password:String}
+pub(super) struct Account {
+    pub(super) host:String, pub(super) port:u16, pub(super) user:String, pub(super) password:String,
+}
 fn field<'a>(v:&'a Value,k:&str,max:usize)->Result<&'a str,String>{
     let t=v.get(k).and_then(Value::as_str).ok_or("mailTransportFailed")?;
     if t.is_empty()||t.len()>max||t.bytes().any(|b|b<32||b==127){return Err("mailTransportFailed".into());}
@@ -137,21 +139,6 @@ fn send(args:&Value,dir:PathBuf)->Result<(),String>{
         let _=std::fs::remove_file(&file);
         outcome
 }
-fn number(text:&str,key:&str)->Option<u64>{
-    let tokens=text.split(|c:char|!c.is_ascii_alphanumeric()).collect::<Vec<_>>();
-    tokens.windows(2).find(|w|w[0].eq_ignore_ascii_case(key)).and_then(|w|w[1].parse().ok())
-}
-fn search_ids(text:&str,after:u64,end:u64)->Vec<u64>{
-    let mut found=Vec::new();
-    for line in text.lines(){
-        if line.trim_start().to_ascii_uppercase().starts_with("* SEARCH"){
-            for part in line.split_whitespace().skip(2){
-                if let Ok(uid)=part.parse::<u64>(){if uid>after&&uid<=end{found.push(uid);}}
-            }
-        }
-    }
-    found.sort_unstable();found.dedup();found
-}
 fn header<'a>(head:&'a str,key:&str)->Option<&'a str>{
     head.lines().find_map(|line|line.split_once(':')
         .filter(|(name,_)|name.eq_ignore_ascii_case(key)).map(|(_,value)|value.trim()))
@@ -175,30 +162,41 @@ pub async fn sync_mail_fetch(args:Value)->Result<Value,String>{
     tauri::async_runtime::spawn_blocking(move||fetch(&args)).await.map_err(|_|"mailTransportFailed")?
 }
 fn fetch(args:&Value)->Result<Value,String>{
-        let a=account(args,"imap")?;
-        let after=args.get("afterUid").and_then(Value::as_u64).filter(|x|*x<=i32::MAX as u64)
-            .ok_or("mailTransportFailed")?;
-        let limit=args.get("limit").and_then(Value::as_u64).filter(|x|*x>=1&&*x<=256)
-            .ok_or("mailTransportFailed")? as usize;
-        let status=curl(&a,"imaps","INBOX",&["--request","STATUS INBOX (UIDVALIDITY UIDNEXT)"])?;
-        let validity=number(&status,"UIDVALIDITY").filter(|x|*x>0).ok_or("imapFetchFailed")?;
-        let next=number(&status,"UIDNEXT").filter(|x|*x>0).ok_or("imapFetchFailed")?;
-        let start=after+1;
-        let end=next.saturating_sub(1).min(start+511);
-        let mut received=Vec::new();
-        let mut last=after;
-        if start<=end{
-            let cmd=format!("UID SEARCH UID {start}:{end} HEADER X-Tessera-Wire 2");
-            let found=search_ids(&curl(&a,"imaps","INBOX",&["--request",&cmd])?,after,end);
-            for uid in found.iter().take(limit){
-                last=*uid;
-                // UID address fetch does not modify Seen flags.
-                let raw=curl(&a,"imaps",&format!("INBOX/;UID={uid}"),&[])?;
-                if let Some(item)=message(*uid,&raw){received.push(item);}
-            }
-            if found.len()<=limit{last=last.max(end);}
+    let a=account(args,"imap")?;
+    let after=args.get("afterUid").and_then(Value::as_u64).filter(|uid|*uid<=u32::MAX as u64)
+        .ok_or("imapMailboxFailed")?;
+    let limit=args.get("limit").and_then(Value::as_u64).filter(|n|(1..=16).contains(n))
+        .ok_or("imapMailboxFailed")? as usize;
+    let mut session=crate::imap_transport::open(&a)?;
+    let mailbox=session.examine("INBOX").map_err(|e|crate::imap_transport::failure(e,"imapMailboxFailed"))?;
+    let (validity,next)=match (mailbox.uid_validity,mailbox.uid_next){
+        (Some(validity),Some(next)) if validity>0&&next>0 => (validity,next),
+        _=>{
+            let status=session.status("INBOX","(UIDVALIDITY UIDNEXT)")
+                .map_err(|e|crate::imap_transport::failure(e,"imapMailboxFailed"))?;
+            let validity=status.uid_validity.filter(|value|*value>0).ok_or("imapMailboxFailed")?;
+            let next=status.uid_next.filter(|value|*value>0).ok_or("imapMailboxFailed")?;
+            (validity,next)
         }
-        Ok(json!({"uidValidity":validity.to_string(),"lastFetchedUid":last.to_string(),"messages":received}))
+    };
+    let start=after+1;
+    let end=u64::from(next-1).min(start+511);
+    let mut messages=Vec::new();
+    let mut last=after;
+    if start<=end{
+        let query=format!("UID {start}:{end} HEADER X-Tessera-Wire 2");
+        let mut found=session.uid_search(query).map_err(|e|crate::imap_transport::failure(e,"imapSearchFailed"))?
+            .into_iter().filter(|uid|(start..=end).contains(&u64::from(*uid))).collect::<Vec<_>>();
+        found.sort_unstable();
+        for uid in found.iter().take(limit){
+            last=u64::from(*uid);
+            if let Some(raw)=crate::imap_transport::body(&mut session,*uid)?{
+                if let Some(item)=message(last,&String::from_utf8_lossy(&raw)){messages.push(item);}
+            }
+        }
+        if found.len()<=limit{last=end;}
+    }
+    Ok(json!({"uidValidity":validity.to_string(),"lastFetchedUid":last.to_string(),"messages":messages}))
 }
 #[cfg(test)]
 mod tests{
@@ -226,8 +224,6 @@ mod tests{
         assert_eq!(transport_failure("imaps",Some(67),b""),"imapAuthenticationFailed");
         assert_eq!(transport_failure("smtps",Some(60),b"000"),"mailTlsFailed");
         assert_eq!(transport_failure("smtps",Some(55),b"554"),"smtpSendFailed");
-        assert_eq!(number("* STATUS INBOX (UIDVALIDITY 7 UIDNEXT 90)","UIDVALIDITY"),Some(7));
-        assert_eq!(search_ids("* SEARCH 20 21 20 25\r\n",19,22),vec![20,21]);
         assert!(message(3,"Subject: private\r\n\r\nplaintext").is_none());
         assert!(!address("evil\r\nX-A: test@x.org"));
         let payload=json!({"kind":"packet","source":"12345678-1234-4123-8123-123456789abc",

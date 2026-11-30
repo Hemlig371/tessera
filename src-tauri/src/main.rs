@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod sync_mail;
+mod imap_transport;
 mod sync_launch;
 mod workspace;
 mod sync_secrets;

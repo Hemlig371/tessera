@@ -1,4 +1,5 @@
 
+Desktop IMAP: rust-imap (Apache-2.0 or MIT) and native-tls (Apache-2.0 or MIT). TLS uses the system implementation on Windows and macOS.
 ===== Native platform dependencies =====
 Tauri 2 (including dialog plugin) / rfd / Capacitor: MIT or Apache-2.0 (licenses distributed with source).
 AndroidX, Android support libraries and Kotlin: Apache-2.0.

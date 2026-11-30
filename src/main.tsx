@@ -102,7 +102,9 @@ function App(){
       else if(code==='mailTlsFailed')message='Не удалось установить защищённое соединение с почтовым сервером. Проверьте дату и время системы.';
       else if(code==='mailClientUnavailable')message='Не удалось запустить системный почтовый транспорт.';
       else if(code==='smtpSendFailed')message='Не удалось отправить письмо через SMTP. Проверьте, разрешена ли отправка из почтовых программ.';
-      else if(code==='imapFetchFailed')message='Не удалось прочитать входящие письма через IMAP. Проверьте доступ по IMAP.';
+      else if(code==='imapMailboxFailed')message='IMAP: не удалось открыть папку «Входящие» или получить её состояние.';
+      else if(code==='imapSearchFailed')message='IMAP: не удалось найти письма синхронизации во «Входящих».';
+      else if(code==='imapFetchFailed')message='IMAP: не удалось загрузить письмо синхронизации.';
       else if(code==='invalidMailAddress')message='Проверьте формат почтового адреса.';
       else if(code==='unsupportedMailDomain')message='Этот почтовый домен не поддерживается. Используйте mail.ru, list.ru, yandex.ru или gmail.com.';
       else if(code==='invalidMailPassword')message='Проверьте пароль приложения для почты.';

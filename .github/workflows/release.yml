@@ -1,5 +1,9 @@
 name: Publish Workspace Release
 on:
+  workflow_run:
+    workflows: [Workspace Acceptance]
+    branches: [main]
+    types: [completed]
   workflow_dispatch:
     inputs:
       run:
@@ -15,13 +19,13 @@ permissions:
   contents: write
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_commit.message == 'Release Tessera 1.1.1'))
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      ACCEPTANCE_RUN: ${{ inputs.run }}
-      VERSION: ${{ inputs.version }}
+      ACCEPTANCE_RUN: ${{ inputs.run || github.event.workflow_run.id }}
+      VERSION: ${{ inputs.version || '1.1.1' }}
     steps:
       - name: Verify the green acceptance run
         id: acceptance
@@ -49,7 +53,7 @@ jobs:
 
           - Подключение к Mail.ru, Яндексу и Gmail по профилю или к другому серверу с ручными параметрами SMTP и IMAP.
           - Лимит готового письма 5, 10, 15 или 20 МиБ с учётом предела SMTP-сервера. Лимит файла по умолчанию 10 МиБ.
-          - Чтение IMAP в настольной версии без изменения статуса прочтения. Для обмена пакетами нового формата обновите оба устройства.
+          - Получение писем по UID с локальной проверкой заголовков вместо серверного поиска по нестандартным заголовкам. Повторное сканирование ранее пропущенных писем. Исправление разбора заголовков Android. Совместимость с реальными почтовыми серверами требует практической проверки.
 
           [Инструкция по настройке](https://github.com/$GH_REPO/blob/$TESTED_COMMIT/README.md) · [Сборка и сквозные проверки](https://github.com/$GH_REPO/actions/runs/$ACCEPTANCE_RUN)
 

@@ -87,16 +87,16 @@ jobs:
           api-level: 33
           target: google_apis
           arch: x86_64
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -writable-system
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -writable-system
           script: |
             adb root
-            adb wait-for-device
+            timeout 60 adb wait-for-device
             adb disable-verity
             adb reboot
-            adb wait-for-device
+            timeout 60 adb wait-for-device
             timeout 90 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\\r")" = 1 ]; do sleep 1; done'
             adb root
-            adb wait-for-device
+            timeout 60 adb wait-for-device
             adb remount
             adb shell wm dismiss-keyguard
             adb shell wm size 1080x1920

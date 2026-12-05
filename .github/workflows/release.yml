@@ -17,24 +17,45 @@ on:
 permissions:
   actions: read
   contents: write
+concurrency: workspace-release
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_commit.message == 'Release Tessera 1.1.2'))
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       ACCEPTANCE_RUN: ${{ inputs.run || github.event.workflow_run.id }}
-      VERSION: ${{ inputs.version || '1.1.2' }}
+      RELEASE_VERSION: '1.1.3'
+      VERSION: ${{ inputs.version || '1.1.3' }}
     steps:
       - name: Verify the green acceptance run
         id: acceptance
         run: |
           [[ "$ACCEPTANCE_RUN" =~ ^[0-9]+$ && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           run=$(gh api "repos/$GH_REPO/actions/runs/$ACCEPTANCE_RUN")
-          jq -e '.status == "completed" and .conclusion == "success" and .path == ".github/workflows/desktop.yml" and .head_branch == "main"' <<< "$run"
-          echo "sha=$(jq -r .head_sha <<< "$run")" >> "$GITHUB_OUTPUT"
+          jq -e --arg repo "$GH_REPO" '
+            .status == "completed" and .conclusion == "success" and
+            .path == ".github/workflows/desktop.yml" and .head_branch == "main" and
+            .head_repository.full_name == $repo and (.event == "push" or .event == "workflow_dispatch")
+          ' <<< "$run"
+          sha=$(jq -er .head_sha <<< "$run")
+          tested_version=$(gh api "repos/$GH_REPO/contents/package.json?ref=$sha" --jq .content | base64 --decode | jq -er .version)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run && "$tested_version" != "$RELEASE_VERSION" ]]; then
+            echo "No automatic release for the tested version $tested_version"
+            exit 0
+          fi
+          [[ "$tested_version" == "$VERSION" ]]
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "Release v$VERSION already exists"
+            exit 0
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Download the verified install bundles
+        if: steps.acceptance.outputs.sha != ''
         run: |
           gh run download "$ACCEPTANCE_RUN" -D bundles -n tessera-android-release -n tessera-windows -n tessera-macos
           (cd bundles/tessera-android-release && sha256sum --check SHA256SUMS)
@@ -45,18 +66,25 @@ jobs:
           mv bundles/tessera-android-release/signature.txt release/Android-signature.txt
           (cd release && sha256sum *.apk *.dmg *.exe > SHA256SUMS && sha256sum --check SHA256SUMS)
       - name: Publish on GitHub
+        if: steps.acceptance.outputs.sha != ''
         env:
           TESTED_COMMIT: ${{ steps.acceptance.outputs.sha }}
         run: |
           cat > notes.md <<NOTES
           Tessera вручную синхронизирует папку на Android, Windows и macOS через общий почтовый ящик. Имена и содержимое файлов шифруются на устройстве.
 
-          - Подключение к Mail.ru, Яндексу и Gmail по профилю или к другому серверу с ручными параметрами SMTP и IMAP.
-          - Лимит готового письма 5, 10, 15 или 20 МиБ с учётом предела SMTP-сервера. Лимит файла по умолчанию 10 МиБ.
-          - Общая локальная корзина .tessera-trash для завершённых операций удаления и замены, без отдельных служебных папок для каждого файла. Корзина исключена из синхронизации, очистка ручная. Аварийное восстановление сохранено.
+          NOTES
+          if [[ "$VERSION" == "$RELEASE_VERSION" ]]; then
+            cat >> notes.md <<'NOTES'
+          - Синхронизация из шторки Android пропускает касания к открытому приложению во время обмена.
+          - Повреждённые письма пропускаются с предупреждением. Если загрузку прервала сеть, следующий запуск продолжит с сохранённой позиции.
+
+          NOTES
+          fi
+          cat >> notes.md <<NOTES
 
           [Инструкция по настройке](https://github.com/$GH_REPO/blob/$TESTED_COMMIT/README.md) · [Сборка и сквозные проверки](https://github.com/$GH_REPO/actions/runs/$ACCEPTANCE_RUN)
 
-          Android APK имеет одноразовую подпись. Если Android сообщает о несовпадении сертификатов, сохраните ключ пространства и почтовые реквизиты перед удалением предыдущей сборки. Начните проверку на копии рабочей папки.
+          APK подписан одноразовым ключом сборки. Для обновления Android потребуется переустановка. Перед удалением старой версии сохраните ключ пространства, почтовые реквизиты и резервную копию рабочей папки.
           NOTES
           gh release create "v$VERSION" release/* --target "$TESTED_COMMIT" --title "Tessera $VERSION" --notes-file notes.md

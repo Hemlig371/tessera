@@ -24,6 +24,7 @@ const tls=process.env.TESSERA_TEST_CA?tlsMail(temp,process.env.TESSERA_TEST_CA):
 const messages=[];
 let cutoff=Infinity;
 let sendFailure;
+let failFetchAfter=Infinity;
 let advertisedSize=null;
 let failAfter=Infinity;
 let interrupted;
@@ -61,8 +62,11 @@ async function device(name,oneShot){
     if(cmd==='sync_mail_fetch'){
       fetches.push(arg.args.afterUid);
       if(tls)return tls.fetch(arg.args.afterUid,cutoff);
+      if(arg.args.afterUid>=failFetchAfter)throw Error('mailTimeout');
       const batch=messages.filter(m=>m.uid>arg.args.afterUid&&m.uid<=cutoff).slice(0,arg.args.limit);
-      return {uidValidity:'1',lastFetchedUid:String(batch.at(-1)?.uid??arg.args.afterUid),messages:batch};
+      return {uidValidity:'1',lastFetchedUid:String(batch.at(-1)?.uid??arg.args.afterUid),
+        messages:batch.filter(m=>!m.invalid),
+        invalidMessages:batch.filter(m=>m.invalid).map(({uid,source})=>({uid,source}))};
     }
     assert.equal(cmd,'workspace_io');
     const path=join(dir,arg.path);
@@ -363,5 +367,30 @@ try{
     await quiet.page.waitForFunction(()=>!document.querySelector('fieldset').disabled);
     assert.deepEqual(quiet.reports,['Почта приняла: 1 · Обновлено: 0 · Удалено: 0 · Конфликтов: 0']);
   }
-  console.log('Two isolated UI profiles passed snapshot, partial delivery, external edits, conflicts, exclusions, deletions and type changes.');
+  if(!tls){
+    const sender=await device('damaged-mail-sender'),receiver=await device('damaged-mail-receiver');
+    await sender.page.getByRole('button',{name:'Создать ключ'}).click();
+    await receiver.page.getByLabel('Ключ пространства').fill(await sender.page.getByLabel('Ключ пространства').inputValue());
+    await writeFile(join(sender.dir,'before.txt'),'before');
+    await sync(sender);
+    await sync(receiver);
+    const baseline=messages.at(-1);
+    const damaged=Buffer.from(baseline.payload,'base64');
+    damaged[damaged.length-1]^=1;
+    messages.push({uid:baseline.uid+1,source:baseline.source,payload:damaged.toString('base64')});
+    messages.push({uid:baseline.uid+2,source:baseline.source,invalid:true});
+    await writeFile(join(sender.dir,'after.txt'),'after');
+    await sync(sender);
+
+    failFetchAfter=baseline.uid+2;
+    assert.match(await syncStatus(receiver),/Почтовый сервер не ответил вовремя/);
+    assert.ok(!(await readdir(receiver.dir)).includes('after.txt'));
+    failFetchAfter=Infinity;
+    receiver.fetches.length=0;
+    assert.match(await sync(receiver),/Повреждённых писем пропущено: 2/);
+    assert.equal(receiver.fetches[0],baseline.uid);
+    assert.equal(await readFile(join(receiver.dir,'after.txt'),'utf8'),'after');
+    assert.doesNotMatch(await sync(receiver),/Повреждённых писем пропущено/);
+  }
+  console.log('UI sync regression scenarios passed.');
 }finally{await browser.close();server.close();await rm(temp,{recursive:true,force:true});}

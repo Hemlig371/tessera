@@ -24,7 +24,7 @@ class QuickSyncActivity : MainActivity() {
         return try{
             checkNotNull(startService(Intent(this,SyncForegroundService::class.java)))
             running=true
-            bridge.webView.alpha=0f
+            window.attributes=window.attributes.apply { alpha=0f }
             window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
             true
         }catch(_:RuntimeException){false}
@@ -36,7 +36,7 @@ class QuickSyncActivity : MainActivity() {
         if(displayed) finish()
         else{
             window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
-            bridge.webView.alpha=1f
+            window.attributes=window.attributes.apply { alpha=1f }
         }
     }
 

@@ -43,7 +43,7 @@ class SyncMailPlugin : Plugin() {
             val out=ByteArrayOutputStream()
             while(true) {
                 val b=input.read()
-                if(b<0) throw IllegalStateException("transportClosed")
+                if(b<0) throw java.io.EOFException("transportClosed")
                 if(b==10) break
                 if(out.size()>=max) throw IllegalStateException("mailLimit")
                 if(b!=13) out.write(b)
@@ -56,7 +56,7 @@ class SyncMailPlugin : Plugin() {
             var offset=0
             while(offset<size) {
                 val n=input.read(bytes,offset,size-offset)
-                if(n<0) throw IllegalStateException("transportClosed")
+                if(n<0) throw java.io.EOFException("transportClosed")
                 offset+=n
             }
             return bytes
@@ -190,7 +190,7 @@ class SyncMailPlugin : Plugin() {
                 val failure=when(error){
                     is java.net.SocketTimeoutException -> "mailTimeout"
                     is javax.net.ssl.SSLException -> "mailTlsFailed"
-                    is java.net.ConnectException,is java.net.UnknownHostException -> "mailConnectionFailed"
+                    is java.io.EOFException,is java.net.SocketException,is java.net.UnknownHostException -> "mailConnectionFailed"
                     else -> error.message?.takeIf { it in known } ?: "mailTransportFailed"
                 }
                 call.reject(failure)
@@ -247,6 +247,19 @@ class SyncMailPlugin : Plugin() {
             JSObject()
         }
     }
+    private fun fetchMessage(uid:Long,head:String,body:String):JSObject? {
+        if(header(head,"X-Tessera-Wire")!="2")return null
+        val kind=header(head,"X-Tessera-Kind")
+        val source=header(head,"X-Tessera-Source")
+        val id=header(head,"X-Tessera-Id")
+        val offset=header(head,"X-Tessera-Offset")?.toIntOrNull()
+        val data=body.replace(Regex("\\s"),"")
+        if(kind !in setOf("packet","receipt","chunk") || source==null || id==null ||
+            offset==null || data.length>MAX_OUTBOUND_MAIL || !data.matches(Regex("[A-Za-z0-9+/=]+")))return null
+        return JSObject().put("uid",uid).put("kind",kind).put("source",source)
+            .put("id",id).put("offset",offset).put("payload",data)
+    }
+
     @PluginMethod fun fetch(call:PluginCall) {
         launch(call) {
             val a=account(call,"imap")
@@ -256,6 +269,7 @@ class SyncMailPlugin : Plugin() {
             var validity=0L
             var uidNext=0L
             val messages=JSArray()
+            val invalidMessages=JSArray()
             var lastFetchedUid=after
             connect(a).use { ch ->
                 if(!ch.line().startsWith("* OK",ignoreCase=true)) throw IllegalStateException()
@@ -296,22 +310,10 @@ class SyncMailPlugin : Plugin() {
                         if(actual==uid){
                             val mime=raw.toString(Charsets.UTF_8)
                             val separator=Regex("\r?\n\r?\n").find(mime)
-                            if(separator!=null){
-                                val head=mime.substring(0,separator.range.first)
-                                if(header(head,"X-Tessera-Wire")=="2"){
-                                    val kind=header(head,"X-Tessera-Kind")
-                                    val source=header(head,"X-Tessera-Source")
-                                    val id=header(head,"X-Tessera-Id")
-                                    val offset=header(head,"X-Tessera-Offset")?.toIntOrNull()
-                                    val data=mime.substring(separator.range.last+1).replace(Regex("\\s"),"")
-                                    if(kind in setOf("packet","receipt","chunk") && source!=null && id!=null &&
-                                        offset!=null && data.length<=MAX_OUTBOUND_MAIL &&
-                                        data.matches(Regex("[A-Za-z0-9+/=]+"))) {
-                                        messages.put(JSObject().put("uid",uid).put("kind",kind)
-                                            .put("source",source).put("id",id).put("offset",offset).put("payload",data))
-                                    }else throw IllegalStateException("imapFetchFailed")
-                                }else throw IllegalStateException("imapFetchFailed")
-                            }else throw IllegalStateException("imapFetchFailed")
+                            val head=separator?.let { mime.substring(0,it.range.first) } ?: mime
+                            val item=separator?.let { fetchMessage(uid,head,mime.substring(it.range.last+1)) }
+                            if(item!=null)messages.put(item)
+                            else invalidMessages.put(JSObject().put("uid",uid).put("source",header(head,"X-Tessera-Source")))
                         }
                     }
                 }
@@ -322,6 +324,7 @@ class SyncMailPlugin : Plugin() {
                 put("uidValidity",validity.toString())
                 put("lastFetchedUid",lastFetchedUid.toString())
                 put("messages",messages)
+                put("invalidMessages",invalidMessages)
             }
         }
     }

@@ -198,9 +198,12 @@ fn control_line(stream: &mut impl Read) -> Result<Vec<u8>, &'static str> {
 
 pub(super) fn failure(error: imap::Error, phase: &'static str) -> &'static str {
     if let imap::Error::Io(error) = error {
-        if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
-            return "mailTimeout";
-        }
+        return match error.kind(){
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "mailTimeout",
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset |
+                io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe => "mailConnectionFailed",
+            _ => phase,
+        };
     }
     phase
 }

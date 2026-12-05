@@ -234,18 +234,25 @@ fn fetch(args:&Value)->Result<Value,String>{
     let start=after+1;
     let end=u64::from(next-1).min(start+511);
     let mut messages=Vec::new();
+    let mut invalid_messages=Vec::new();
     let mut last=after;
     if start<=end{
         let found=crate::imap_transport::candidate_uids(&mut session,start as u32,end as u32)?;
         for uid in found.iter().take(limit){
             last=u64::from(*uid);
             if let Some(raw)=crate::imap_transport::body(&mut session,*uid)?{
-                if let Some(item)=message(last,&String::from_utf8_lossy(&raw)){messages.push(item);}
+                let raw=String::from_utf8_lossy(&raw);
+                if let Some(item)=message(last,&raw){
+                    messages.push(item);
+                }else{
+                    let head=raw.split_once("\r\n\r\n").or_else(||raw.split_once("\n\n")).map_or(raw.as_ref(),|(head,_)|head);
+                    invalid_messages.push(json!({"uid":last,"source":header(head,"X-Tessera-Source")}));
+                }
             }
         }
         if found.len()<=limit{last=end;}
     }
-    Ok(json!({"uidValidity":validity.to_string(),"lastFetchedUid":last.to_string(),"messages":messages}))
+    Ok(json!({"uidValidity":validity.to_string(),"lastFetchedUid":last.to_string(),"messages":messages,"invalidMessages":invalid_messages}))
 }
 #[cfg(test)]
 mod tests{

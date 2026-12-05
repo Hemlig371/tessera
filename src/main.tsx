@@ -87,12 +87,13 @@ function App(){
         return synchronize(folder,account,key,limit*1024*1024,mailLimit*1024*1024,full,setStatus);
       });
       const summary=['Почта приняла: '+result.sent,'Обновлено: '+result.updated,'Удалено: '+result.removed,'Конфликтов: '+result.conflict];
+      if(result.invalidMail)summary.push('Повреждённых писем пропущено: '+result.invalidMail);
       if(result.skipped)summary.push('Пропущено: '+result.skipped);
       if(result.pending)summary.push('Не все части получены: '+result.pending);
       if(result.deferred)summary.push('Отложено удалений: '+result.deferred);
       if(result.waiting)summary.push('Отложено изменений: '+result.waiting);
       message=summary.join(' · ');
-      close=!result.skipped && !result.conflict && !result.pending && !result.deferred && !result.waiting&&localStorage.getItem('auto-close')==='yes';
+      close=!result.invalidMail && !result.skipped && !result.conflict && !result.pending && !result.deferred && !result.waiting&&localStorage.getItem('auto-close')==='yes';
     }catch(error){
       const code=typeof error==='string'?error:error instanceof Error?error.message:'';
       if(code==='mailboxFull')message='Почтовый ящик переполнен. Освободите место и повторите синхронизацию.';

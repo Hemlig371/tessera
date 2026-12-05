@@ -5,7 +5,7 @@ import {b64,un64} from '../core/folder-sync';
 import {openPacket,type MailFormat} from '../core/mail-packet';
 
 export type Item = {uid:number;source:string;payload:string};
-export type Page = {uidValidity:string;lastFetchedUid:string;messages:Item[]};
+export type Page = {uidValidity:string;lastFetchedUid:string;messages:Item[];invalidMessages?:{uid:number;source?:string|null}[]};
 const android = registerPlugin<{
   send(args:object):Promise<void>; fetch(args:object):Promise<Page>; smtpSize(args:object):Promise<{bytes?:number}>
 }>('SyncMail');

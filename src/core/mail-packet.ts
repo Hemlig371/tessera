@@ -6,6 +6,7 @@ export type MailFormat = typeof mailFormats[number];
 export const currentMailFormat = 5;
 const limits = {2:512*1024,3:4*1024*1024,4:7*1024*1024,5:32*1024*1024};
 export const packetLimit = limits[currentMailFormat];
+export class InvalidMailPacket extends Error {}
 
 export async function importWorkspaceKey(raw: Uint8Array<ArrayBuffer>) {
   if (raw.length !== 32) throw new Error('Invalid workspace key');
@@ -34,22 +35,25 @@ export async function openPacket(key: CryptoKey, wire: Uint8Array<ArrayBuffer>, 
   const magic = encoder.encode('TESSERA'+format);
   const start = magic.length + ivSize;
   if (wire.length < start + 17 || wire.length > start + limit + 17 ||
-      !magic.every((byte, i) => wire[i] === byte)) throw new Error('Invalid packet');
+      !magic.every((byte, i) => wire[i] === byte)) throw new InvalidMailPacket('Invalid packet');
   const decrypted = new Uint8Array(await crypto.subtle.decrypt({
     name:'AES-GCM', iv:wire.slice(magic.length,start), additionalData:magic
   }, key, wire.slice(start)));
   if (decrypted[0] === 0) return decrypted.slice(1);
-  if (decrypted[0] !== 1) throw new Error('Invalid compression');
+  if (decrypted[0] !== 1) throw new InvalidMailPacket('Invalid compression');
   const reader = new Blob([decrypted.subarray(1)]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
   const parts: Uint8Array[] = [];
   let length = 0;
   while (true) {
-    const item = await reader.read();
+    const item = await reader.read().catch(error => {
+      if (error instanceof TypeError) throw new InvalidMailPacket('Invalid compression', {cause:error});
+      throw error;
+    });
     if (item.done) break;
     length += item.value.length;
     if (length > limit) {
       await reader.cancel();
-      throw new Error('Expanded packet too large');
+      throw new InvalidMailPacket('Expanded packet too large');
     }
     parts.push(item.value);
   }

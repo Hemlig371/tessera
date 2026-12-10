@@ -258,7 +258,7 @@ async function journalRecovery(){
   });
   const letters=messages.length;
   await writeFile(join(dir,'new.txt'),'new');
-  assert.match(await syncStatus(deviceWithJournal),/Обмен не завершён/);
+  assert.match(await sync(deviceWithJournal),/Почта приняла: 1/);
   const interrupted=await journalSnapshot(page);
   assert.deepEqual(interrupted.snapshot,old.snapshot);
   assert.ok(interrupted.deltas>0);

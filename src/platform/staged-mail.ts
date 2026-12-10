@@ -12,13 +12,13 @@ export function stagedMail(db:IDBDatabase,prefix:string){
   const ids=new WeakMap<Item,Promise<string>>();
   let last:{id:string;item:Item}|undefined;
 
-  function transact<T>(mode:IDBTransactionMode,run:(store:IDBObjectStore,done:(value:T)=>void,tx:IDBTransaction)=>void){
+  function transact<T>(mode:IDBTransactionMode,run:(store:IDBObjectStore,done:(value:T)=>void)=>void){
     return new Promise<T>((resolve,reject)=>{
       const tx=db.transaction('sync',mode);
       let value:T;
       tx.oncomplete=()=>resolve(value);
       tx.onabort=()=>reject(tx.error??Error('stagingFailed'));
-      run(tx.objectStore('sync'),result=>{value=result;},tx);
+      run(tx.objectStore('sync'),result=>{value=result;});
     });
   }
 
@@ -95,26 +95,5 @@ export function stagedMail(db:IDBDatabase,prefix:string){
     for(const slot of await linkedSlots())if(!active.has(slot))await remove(slot);
   }
 
-  // Materialize the legacy per-part keys only when the user explicitly
-  // prepares a downgrade. Each slot can be resumed after interruption.
-  async function restoreLegacy(){
-    for(const slot of await linkedSlots()){
-      await transact<void>('readwrite',(store,_done,tx)=>{
-        const link=store.get(slotKey(slot));
-        link.onsuccess=()=>{
-          const id=link.result as string|undefined;
-          if(!id)return;
-          const body=store.get(bodyKey(id));
-          body.onsuccess=()=>{
-            if(!body.result){tx.abort();return;}
-            store.put(body.result,slot);
-            store.delete(slotKey(slot));
-            release(store,id);
-          };
-        };
-      });
-    }
-  }
-
-  return {put,read,remove,prune,restoreLegacy};
+  return {put,read,remove,prune};
 }

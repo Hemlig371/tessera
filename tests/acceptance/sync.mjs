@@ -183,8 +183,17 @@ async function journalSnapshot(page){
         const values=store.getAll();
         tx.oncomplete=()=>{
           const index=keys.result.findIndex(key=>typeof key==='string'&&!key.includes(':'));
+          const prefix=keys.result[index];
+          const snapshot=values.result[index];
+          const deltas=keys.result.flatMap((key,i)=>Array.isArray(key)&&key[0]===prefix?[values.result[i]]:[]);
+          const known={...snapshot?.known};
+          for(const row of deltas){
+            if(row.map!=='known')continue;
+            if(row.value===undefined)delete known[row.key];
+            else known[row.key]=row.value;
+          }
           const staged=keys.result.filter(key=>Array.isArray(key)&&key[0].endsWith(':staged-mail'));
-          resolve({snapshot:values.result[index],deltas:keys.result.filter(Array.isArray).length,
+          resolve({snapshot,known,deltas:deltas.length,
             stagedBodies:staged.filter(key=>key[1]==='body').length,
             stagedSlots:staged.filter(key=>key[1]==='slot').length});
         };
@@ -204,7 +213,39 @@ async function journalRecovery(){
   assert.ok(old.snapshot.known['old.txt']);
   assert.equal(old.deltas,0);
 
-  await page.evaluate(()=>{
+  await writeFile(join(dir,'delta.txt'),'delta');
+  await sync(deviceWithJournal);
+  const delta=await journalSnapshot(page);
+  assert.deepEqual(delta.snapshot,old.snapshot);
+  assert.ok(delta.known['delta.txt']);
+  assert.ok(delta.deltas>0);
+  await page.reload();
+  const afterReload=messages.length;
+  assert.match(await sync(deviceWithJournal),/Почта приняла: 0/);
+  assert.equal(messages.length,afterReload);
+
+  await page.evaluate(async()=>{
+    const db=await new Promise((resolve,reject)=>{
+      const request=window.indexedDB.open('workspace-files-v1',1);
+      request.onsuccess=()=>resolve(request.result);
+      request.onerror=()=>reject(request.error);
+    });
+    try{
+      await new Promise((resolve,reject)=>{
+        const tx=db.transaction('sync','readwrite');
+        const store=tx.objectStore('sync');
+        const keys=store.getAllKeys();
+        keys.onsuccess=()=>{
+          const prefix=keys.result.find(key=>typeof key==='string'&&!key.includes(':'));
+          for(let index=0;index<1024;index++){
+            const key='obsolete-'+index;
+            store.put({map:'outgoing',key},[prefix,'map','outgoing',key]);
+          }
+        };
+        tx.oncomplete=resolve;
+        tx.onabort=()=>reject(tx.error);
+      });
+    }finally{db.close();}
     const put=window.IDBObjectStore.prototype.put;
     window.IDBObjectStore.prototype.put=function(value,key){
       const request=put.call(this,value,key);
@@ -418,11 +459,8 @@ async function runRegression(){
     const staged=await journalSnapshot(right.page);
     assert.equal(staged.stagedBodies,1);
     assert.equal(staged.stagedSlots,2);
-    await right.page.getByRole('button',{name:'Подключение',exact:true}).click();
-    await right.page.getByRole('button',{name:'Подготовить данные для старой версии'}).click();
-    await right.page.getByText('Данные подготовлены.',{exact:false}).waitFor();
-    assert.equal((await journalSnapshot(right.page)).stagedSlots,0);
     await right.page.reload();
+    assert.equal((await journalSnapshot(right.page)).stagedSlots,2);
     await injectShared(1);
     assert.match(await sync(right),/Обновлено: 2/);
     for(const event of sharedEvents)assert.deepEqual(await readFile(join(right.dir,event.path)),sharedData);
@@ -545,7 +583,7 @@ async function runRegression(){
     await utimes(path,fixedTimestamp,fixedTimestamp);
     assert.match(await sync(sameMetadata),/Почта приняла: 1/);
     const snapshot=await journalSnapshot(sameMetadata.page);
-    assert.equal(snapshot.snapshot.known['same.txt'].hash,createHash('sha256').update('bbb').digest('hex'));
+    assert.equal(snapshot.known['same.txt'].hash,createHash('sha256').update('bbb').digest('hex'));
     await sameMetadata.page.context().close();
   }
   if(!tls)await journalRecovery();

@@ -43,16 +43,17 @@ export function readJournal(db:IDBDatabase,prefix:string){
   });
 }
 
-// Keep the original snapshot key and database version for downgrade. A clean
-// cycle folds committed deltas into that snapshot atomically. After a process
-// crash, restart this version to recover and checkpoint before downgrading.
-export function checkpointJournal(db:IDBDatabase,prefix:string){
+// Recovery reads committed deltas directly. Compact periodically to bound the
+// number of rows and tombstones loaded alongside the base snapshot.
+const compactionThreshold=1024;
+export function compactJournal(db:IDBDatabase,prefix:string){
   return new Promise<void>((resolve,reject)=>{
     const tx=db.transaction('sync','readwrite');
     const store=tx.objectStore('sync');
+    const snapshot=store.getKey(prefix);
     const changes=store.count(rows(prefix));
     changes.onsuccess=()=>{
-      if(!changes.result)return;
+      if(!changes.result||(snapshot.result!==undefined&&changes.result<compactionThreshold))return;
       read(tx,prefix,state=>{
         if(state)store.put(state,prefix);
         store.delete(rows(prefix));

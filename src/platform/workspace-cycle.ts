@@ -1,5 +1,5 @@
 import {stagedMail} from './staged-mail';
-import {checkpointJournal,readJournal,trackJournal,type MailFailure} from './workspace-journal';
+import {compactJournal,readJournal,trackJournal,type MailFailure} from './workspace-journal';
 import {apply,applyDeferredRemovals,collect,digest,hasLocalChanges,safePath,scan,type Packet} from '../core/folder-sync';
 import {parseSyncInvitation} from '../core/sync-pairing';
 import {currentMailFormat,importWorkspaceKey,InvalidMailPacket,mailFormats,type MailFormat} from '../core/mail-packet';
@@ -56,15 +56,6 @@ function transferKey(id:string,format:MailFormat,partSize?:number){
 function journalKey(folder:string,account:MailAccount,fingerprint:string){
   return digest(encoder.encode(JSON.stringify([folder,account.address.toLowerCase(),fingerprint,...(account.mailboxId?[account.mailboxId]:[])])));
 }
-export async function prepareWorkspaceDowngrade(folder:string,account:MailAccount,invitation:string){
-  const prefix=await journalKey(folder,account,await digest(parseSyncInvitation(invitation)));
-  const db=await openStore();
-  try{
-    await checkpointJournal(db,prefix);
-    await stagedMail(db,prefix).restoreLegacy();
-  }finally{db.close();}
-}
-
 export async function checkLocalWorkspace(folder:string,account:MailAccount,invitation:string,limit:number,signal?:AbortSignal){
   const prefix=await journalKey(folder,account,await digest(parseSyncInvitation(invitation)));
   const db=await openStore();
@@ -363,7 +354,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       waiting:Object.values(waiting).filter(entry=>!ignore(entry.path)&&entry.size<=limit).length};
   }finally{
     await closeMailSession(sessionId).catch(()=>undefined);
-    try{await checkpointJournal(db,prefix);}finally{
+    try{await compactJournal(db,prefix);}finally{
       try{await clearMailCache(db,mailCache);}finally{db.close();}
     }
   }

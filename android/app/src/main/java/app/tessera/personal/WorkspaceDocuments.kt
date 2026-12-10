@@ -94,8 +94,41 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
         clearTransaction()
         if(old!=null && target!=null)archiveToTrash(parent,old.uri,tx.getString("name"))
     }
+    private fun scanHashes(data:String):JSONArray {
+        val request=JSONObject(data)
+        val paths=request.getJSONArray("paths")
+        val limit=request.getLong("limit")
+        require(paths.length()<=32 && limit in 0L..64L*1024*1024)
+        val listings=mutableMapOf<Uri,Map<String,List<Entry>>>()
+        val hashes=JSONArray()
+        repeat(paths.length()) { index ->
+            val names=parts(paths.getString(index))
+            var parent=root
+            for((depth,name) in names.withIndex()){
+                val entries=listings.getOrPut(parent) { children(parent).groupBy { it.name } }
+                val entry=requireNotNull(entries[name]?.singleOrNull())
+                check(entry.dir==(depth<names.lastIndex))
+                parent=entry.uri
+            }
+            val digest=MessageDigest.getInstance("SHA-256")
+            val buffer=ByteArray(65536)
+            var size=0L
+            requireNotNull(resolver.openInputStream(parent)).use { input ->
+                while(true){
+                    val count=input.read(buffer)
+                    if(count<0)break
+                    size+=count
+                    check(size<=64L*1024*1024)
+                    digest.update(buffer,0,count)
+                }
+            }
+            hashes.put(if(size>limit)JSONObject.NULL else digest.digest().joinToString("") { "%02x".format(it) })
+        }
+        return hashes
+    }
     fun run(op:String,path:String,data:String?,expected:String?):Any? {
         recover()
+        if(op=="hashes")return scanHashes(requireNotNull(data))
         if(op=="list") {
             val out=JSONArray()
             val patterns=JSONArray(data ?: "[]")

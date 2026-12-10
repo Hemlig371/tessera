@@ -37,7 +37,7 @@ fn main() {
             sync_launch::workspace_launch_mode, sync_launch::workspace_report_sync,
             sync_launch::workspace_hide_quiet_window,
             sync_secrets::sync_secret_store, sync_secrets::sync_secret_load,
-            sync_secrets::sync_secret_remove, sync_mail::sync_mail_send, sync_mail::sync_mail_fetch, sync_mail::sync_mail_smtp_size
+            sync_secrets::sync_secret_remove, sync_mail::sync_mail_send, sync_mail::sync_mail_fetch, sync_mail::sync_mail_smtp_size, sync_mail::sync_mail_close
         ])
         .run(tauri::generate_context!()).expect("Tessera startup failed");
 }

@@ -1,6 +1,7 @@
 import {randomBytes} from 'node:crypto';
-import {expect,it} from 'vitest';
-import {importWorkspaceKey,openPacket,sealPacket} from '../../src/core/mail-packet';
+import {gzipSync,gunzipSync} from 'node:zlib';
+import {expect,it,vi} from 'vitest';
+import {importWorkspaceKey,openPacket,preparePacket,sealPacket} from '../../src/core/mail-packet';
 import {mailAccount} from '../../src/core/mail-account';
 import {mailSize,mailSizeLimit,packetBytes,sendBatch} from '../../src/core/mail-batch';
 import {digest,type Operation,type Packet} from '../../src/core/folder-sync';
@@ -52,4 +53,54 @@ it('uses the space in the last fragment letter for the next file',async()=>{
   expect(messages.map(letter=>letter.map(({count,part})=>({count,part})))).toEqual([
     [{count:2,part:0}], [{count:2,part:1},{count:1,part:0}],
   ]);
+});
+
+it('keeps the existing encrypted envelope and raw and gzip payloads',async()=>{
+  const key=await importWorkspaceKey(crypto.getRandomValues(new Uint8Array(32)));
+  for(const [bytes,flag] of [[Uint8Array.of(42),0],[new Uint8Array(16384).fill(42),1]] as const){
+    const wire=await sealPacket(key,bytes);
+    const magic=wire.slice(0,8);
+    expect(new TextDecoder().decode(magic)).toBe('TESSERA5');
+    const payload=new Uint8Array(await crypto.subtle.decrypt({
+      name:'AES-GCM',iv:wire.slice(8,20),additionalData:magic,tagLength:128
+    },key,wire.slice(20)));
+    expect(payload[0]).toBe(flag);
+    const restored=flag?gunzipSync(payload.subarray(1)):payload.subarray(1);
+    expect(Uint8Array.from(restored)).toEqual(bytes);
+  }
+});
+
+it.each([2,3,4,5] as const)('opens legacy format %i envelopes',async format=>{
+  const key=await importWorkspaceKey(crypto.getRandomValues(new Uint8Array(32)));
+  const bytes=new TextEncoder().encode('old reader fixture');
+  const magic=new TextEncoder().encode('TESSERA'+format);
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const compressed=gzipSync(bytes);
+  const payload=Uint8Array.of(1,...compressed);
+  const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:magic},key,payload);
+  const wire=Uint8Array.of(...magic,...iv,...new Uint8Array(ciphertext));
+  expect(await openPacket(key,wire,format)).toEqual(bytes);
+});
+
+it('stops feeding gzip once the MIME body budget is exceeded',async()=>{
+  const compression=globalThis.CompressionStream;
+  let inputBytes=0;
+  vi.stubGlobal('CompressionStream',new Proxy(compression,{construct(target,args){
+    const stream=Reflect.construct(target,args) as CompressionStream;
+    const writer=stream.writable.getWriter();
+    return {
+      readable:stream.readable,
+      writable:new WritableStream<Uint8Array<ArrayBuffer>>({
+        write(chunk){inputBytes+=chunk.length;return writer.write(chunk);},
+        close(){return writer.close();},
+        abort(reason){return writer.abort(reason);}
+      })
+    };
+  }}));
+  try{
+    const input=Uint8Array.from(randomBytes(1024*1024));
+    expect(await preparePacket(input,64*1024)).toBeUndefined();
+    expect(inputBytes).toBeGreaterThan(64*1024);
+    expect(inputBytes).toBeLessThan(input.length/2);
+  }finally{vi.unstubAllGlobals();}
 });

@@ -208,36 +208,43 @@ pub(super) fn failure(error: imap::Error, phase: &'static str) -> &'static str {
     phase
 }
 
-pub(super) fn candidate_uids<T: Read + Write>(session: &mut Session<T>, start: u32, end: u32) -> Result<Vec<u32>, &'static str> {
-    let replies = session.uid_fetch(format!("{start}:{end}"), "(UID BODY.PEEK[HEADER])")
-        .map_err(|error| failure(error, "imapFetchFailed"))?;
-    let mut found = Vec::new();
-    for reply in replies.iter() {
-        let Some(header) = reply.header() else { continue; };
-        let uid = reply.uid.ok_or("imapFetchFailed")?;
-        if (start..=end).contains(&uid) &&
-            super::sync_mail::header(&String::from_utf8_lossy(header), "X-Tessera-Wire") == Some("2") {
-            found.push(uid);
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) struct Candidate {
+    pub uid:u32,
+    pub size:usize,
+}
+
+pub(super) fn candidate_uids<T: Read + Write>(session:&mut Session<T>,start:u32,end:u32)->Result<Vec<Candidate>,&'static str>{
+    let replies=session.uid_fetch(format!("{start}:{end}"),"(UID RFC822.SIZE BODY.PEEK[HEADER])")
+        .map_err(|error|failure(error,"imapFetchFailed"))?;
+    let mut found=Vec::new();
+    for reply in replies.iter(){
+        let Some(header)=reply.header() else{continue;};
+        let uid=reply.uid.ok_or("imapFetchFailed")?;
+        if (start..=end).contains(&uid)&&super::sync_mail::header(&String::from_utf8_lossy(header),"X-Tessera-Wire")==Some("2"){
+            let size=reply.size.filter(|size|*size>0).map(|size|size as usize)
+                .unwrap_or(super::sync_mail::MAX_INBOUND_MAIL);
+            found.push(Candidate{uid,size});
         }
     }
-    found.sort_unstable();
-    found.dedup();
+    found.sort_unstable_by_key(|item|item.uid);
+    found.dedup_by_key(|item|item.uid);
     Ok(found)
 }
 
-pub(super) fn body<T: Read + Write>(session: &mut Session<T>, uid: u32) -> Result<Option<Vec<u8>>, &'static str> {
-    let replies = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")
-        .map_err(|error| failure(error, "imapFetchFailed"))?;
-    let mut matching = replies.iter().filter(|reply| reply.uid == Some(uid)).peekable();
-    if matching.peek().is_none() {
-        // A UID can vanish after header enumeration if another client moves or deletes its message.
-        return Ok(None);
-    }
-    let body = matching.find_map(|reply| reply.body()).ok_or("imapFetchFailed")?;
-    if body.len() > super::sync_mail::MAX_INBOUND_MAIL {
-        return Err("imapFetchFailed");
-    }
-    Ok(Some(body.to_vec()))
+pub(super) fn bodies<T: Read + Write>(session:&mut Session<T>,uids:&[u32])->Result<Vec<Option<Vec<u8>>>,&'static str>{
+    let set=uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let replies=session.uid_fetch(set,"(UID BODY.PEEK[])").map_err(|error|failure(error,"imapFetchFailed"))?;
+    uids.iter().map(|uid|{
+        let mut matching=replies.iter().filter(|reply|reply.uid==Some(*uid)).peekable();
+        if matching.peek().is_none(){
+            // A UID can vanish between header enumeration and body fetch.
+            return Ok(None);
+        }
+        let body=matching.find_map(|reply|reply.body()).ok_or("imapFetchFailed")?;
+        if body.len()>super::sync_mail::MAX_INBOUND_MAIL{return Err("imapFetchFailed");}
+        Ok(Some(body.to_vec()))
+    }).collect()
 }
 
 #[cfg(test)]
@@ -269,13 +276,13 @@ mod tests {
     fn enumerates_headers_without_server_search() {
         let ordinary = "Subject: private\r\n\r\n";
         let sync = "Subject: Sync data\r\nx-tessera-wire:\t2\r\n\r\n";
-        let transcript = format!("a1 OK login\r\n* 1 FETCH (UID 6 BODY[HEADER] {{{}}}\r\n{})\r\n* 2 FETCH (BODY[HEADER] {{{}}}\r\n{} UID 7)\r\na2 OK fetched\r\n", ordinary.len(), ordinary, sync.len(), sync);
+        let transcript = format!("a1 OK login\r\n* 1 FETCH (UID 6 BODY[HEADER] {{{}}}\r\n{})\r\n* 2 FETCH (BODY[HEADER] {{{}}}\r\n{} UID 7 RFC822.SIZE 123)\r\na2 OK fetched\r\n", ordinary.len(), ordinary, sync.len(), sync);
         let written = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let stream = Scripted { input: io::Cursor::new(transcript.into_bytes()), written: written.clone() };
         let mut session = Client::new(stream).login("fixture", "isolated").unwrap();
-        assert_eq!(candidate_uids(&mut session, 1, 10), Ok(vec![7]));
+        assert_eq!(candidate_uids(&mut session, 1, 10), Ok(vec![Candidate{uid:7,size:123}]));
         let commands = String::from_utf8_lossy(&written.borrow()).into_owned();
-        assert!(commands.contains("UID FETCH 1:10 (UID BODY.PEEK[HEADER])\r\n"));
+        assert!(commands.contains("UID FETCH 1:10 (UID RFC822.SIZE BODY.PEEK[HEADER])\r\n"));
         assert!(!commands.contains("SEARCH"));
     }
 
@@ -286,7 +293,7 @@ mod tests {
         let written = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let stream = Scripted { input: io::Cursor::new(transcript.to_vec()), written: written.clone() };
         let mut session = Client::new(stream).login("fixture", "isolated").unwrap();
-        assert_eq!(body(&mut session, 7), Ok(Some(b"data".to_vec())));
-        assert!(String::from_utf8_lossy(&written.borrow()).contains("UID FETCH 7 (UID BODY.PEEK[])\r\n"));
+        assert_eq!(bodies(&mut session, &[7, 8]), Ok(vec![Some(b"data".to_vec()),None]));
+        assert!(String::from_utf8_lossy(&written.borrow()).contains("UID FETCH 7,8 (UID BODY.PEEK[])\r\n"));
     }
 }

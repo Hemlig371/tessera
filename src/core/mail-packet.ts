@@ -13,14 +13,62 @@ export async function importWorkspaceKey(raw: Uint8Array<ArrayBuffer>) {
   return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
 }
 
-export async function sealPacket(key: CryptoKey, bytes: Uint8Array<ArrayBuffer>) {
-  const magic = encoder.encode('TESSERA'+currentMailFormat);
+const currentMagic = encoder.encode('TESSERA'+currentMailFormat);
+const tagSize = 16;
+export const wireOverhead = currentMagic.length + ivSize + tagSize + 1;
+
+export async function preparePacket(bytes: Uint8Array<ArrayBuffer>, maxBody = packetLimit) {
   if (bytes.length > packetLimit) throw new Error('Packet too large');
-  const compressed = await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
-  const useGzip = compressed.byteLength < bytes.length;
-  const payload = new Uint8Array(1 + (useGzip ? compressed.byteLength : bytes.length));
-  payload[0] = Number(useGzip);
-  payload.set(useGzip ? new Uint8Array(compressed) : bytes, 1);
+  const gzipLimit = Math.min(maxBody, bytes.length - 1);
+  if (gzipLimit >= 0) {
+    let position = 0;
+    const input = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      pull(controller) {
+        // Bound each write so cancellation does not leave a whole candidate in gzip.
+        const end = Math.min(position + 64 * 1024, bytes.length);
+        controller.enqueue(bytes.subarray(position, end));
+        position = end;
+        if (position === bytes.length) controller.close();
+      }
+    });
+    const reader = input.pipeThrough(new CompressionStream('gzip')).getReader();
+    const parts: Uint8Array[] = [];
+    let length = 0;
+    for (;;) {
+      const item = await reader.read();
+      if (item.done) {
+        const payload = new Uint8Array(1 + length);
+        payload[0] = 1;
+        let offset = 1;
+        for (const part of parts) {
+          payload.set(part, offset);
+          offset += part.length;
+        }
+        return payload;
+      }
+      length += item.value.length;
+      // Emitted bytes cannot shrink, even if the remaining input compresses well.
+      if (length > gzipLimit) {
+        await reader.cancel();
+        break;
+      }
+      parts.push(item.value);
+    }
+  }
+  if (bytes.length > maxBody) return;
+  const payload = new Uint8Array(1 + bytes.length);
+  payload.set(bytes, 1);
+  return payload;
+}
+
+export async function sealPacket(key: CryptoKey, bytes: Uint8Array<ArrayBuffer>) {
+  const payload = await preparePacket(bytes);
+  if (!payload) throw new Error('Packet too large');
+  return encryptPacket(key, payload);
+}
+
+export async function encryptPacket(key: CryptoKey, payload: Uint8Array<ArrayBuffer>) {
+  const magic = currentMagic;
   const iv = crypto.getRandomValues(new Uint8Array(ivSize));
   const ciphertext = await crypto.subtle.encrypt({name:'AES-GCM', iv, additionalData:magic}, key, payload);
   const wire = new Uint8Array(magic.length + ivSize + ciphertext.byteLength);

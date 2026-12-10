@@ -88,6 +88,22 @@ fn read(p:&Path)->Result<Vec<u8>,String>{
     fs::File::open(p).map_err(failure)?.take(LIMIT+1).read_to_end(&mut data).map_err(failure)?;
     if data.len() as u64>LIMIT{return Err("sizeLimit".into())} Ok(data)
 }
+fn scan_hash(path:&Path,limit:u64)->Result<Option<String>,String>{
+    use std::io::Read;
+    if !fs::symlink_metadata(path).map_err(failure)?.is_file(){return Err("unsupportedPath".into());}
+    let mut input=fs::File::open(path).map_err(failure)?.take(LIMIT+1);
+    let mut sha=Sha256::new();
+    let mut buffer=[0;65536];
+    let mut size=0;
+    loop{
+        let read=input.read(&mut buffer).map_err(failure)?;
+        if read==0{break;}
+        size+=read as u64;
+        if size>LIMIT{return Err("sizeLimit".into());}
+        sha.update(&buffer[..read]);
+    }
+    Ok((size<=limit).then(||format!("{:x}",sha.finalize())))
+}
 fn check(p:&Path,expected:Option<&str>)->Result<(),String>{
     if !p.try_exists().map_err(failure)? && expected.is_none(){return Ok(())}
     let hash=format!("{:x}",Sha256::digest(read(p)?));
@@ -193,6 +209,16 @@ pub async fn workspace_io(app:tauri::AppHandle,op:String,path:String,data:Option
             let dir=if path.is_empty(){base.clone()}else{child(&base,&path)?};
             walk(&base,&dir,&mut out,&excluded,path.is_empty())?;
             return Ok(json!(out));
+        }
+        if op=="hashes"{
+            let request:Value=serde_json::from_str(data.as_deref().ok_or("invalidData")?).map_err(failure)?;
+            let paths=request["paths"].as_array().filter(|paths|paths.len()<=32).ok_or("invalidData")?;
+            let limit=request["limit"].as_u64().filter(|limit|*limit<=LIMIT).ok_or("invalidData")?;
+            let mut hashes=Vec::with_capacity(paths.len());
+            for path in paths{
+                hashes.push(scan_hash(&child(&base,path.as_str().ok_or("invalidData")?)?,limit)?);
+            }
+            return Ok(json!(hashes));
         }
         if op=="kind"&&path==".tesseraignore"{recover_directory(&base)?;}
         let p=child(&base,&path)?;

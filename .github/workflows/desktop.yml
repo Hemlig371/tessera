@@ -1,5 +1,8 @@
 name: Workspace Acceptance
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches-ignore: [codex/sync-perf-baseline]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:

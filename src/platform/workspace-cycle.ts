@@ -1,19 +1,17 @@
-import {apply,applyDeferredRemovals,collect,digest,hasLocalChanges,safePath,scan,type Packet,type State} from '../core/folder-sync';
+import {stagedMail} from './staged-mail';
+import {compactJournal,readJournal,trackJournal,type MailFailure} from './workspace-journal';
+import {apply,applyDeferredRemovals,collect,digest,hasLocalChanges,safePath,scan,type Packet} from '../core/folder-sync';
 import {parseSyncInvitation} from '../core/sync-pairing';
 import {currentMailFormat,importWorkspaceKey,InvalidMailPacket,mailFormats,type MailFormat} from '../core/mail-packet';
 import {partSizes,packetBytes,sendBatch} from '../core/mail-batch';
 import type {MailAccount} from '../core/mail-account';
 import {files} from './folder-files';
-import {decryptMailItem,fetchWorkspacePage,sendWorkspacePacket,serverMailLimit,type Item,type Page} from './workspace-mail';
+import {closeMailSession,decryptMailItem,fetchWorkspacePage,sendWorkspacePacket,serverMailLimit,type Item,type Page} from './workspace-mail';
 
 const encoder=new TextEncoder();
 const decoder=new TextDecoder();
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const maxSize=64*1024*1024;
-type MailFailure='invalidMessage'|'invalidPacket';
-type Journal=State & {cursor:number;validity:string|null;policy?:string;headerScan?:boolean;incomplete?:Record<string,number[]>;
-  waiting?:Record<string,{format:MailFormat;path:string;size:number}>;
-  obsolete?:Record<string,{path:string;device?:string}>;invalidMail?:Record<number,MailFailure>};
 async function openStore(){
   return new Promise<IDBDatabase>((ok,fail)=>{
     const request=indexedDB.open('workspace-files-v1',1);
@@ -62,17 +60,46 @@ export async function checkLocalWorkspace(folder:string,account:MailAccount,invi
   const prefix=await journalKey(folder,account,await digest(parseSyncInvitation(invitation)));
   const db=await openStore();
   try{
-    const state=await storeValue<Journal|undefined>(db,prefix,'get');
+    const state=await readJournal(db,prefix);
     return await hasLocalChanges(files,state??{known:{}},limit,signal);
   }finally{db.close();}
 }
-async function readMessage(item:Item,key:CryptoKey,format:MailFormat):Promise<Packet[]>{
-  const decoded=JSON.parse(decoder.decode(await decryptMailItem(item,key,format)));
+type DecodedMail={packets:Packet[];rawSize:number;bytes:Map<Packet,Uint8Array<ArrayBuffer>>};
+async function readMessage(item:Item,key:CryptoKey,format:MailFormat):Promise<DecodedMail>{
+  const raw=await decryptMailItem(item,key,format);
+  const decoded=JSON.parse(decoder.decode(raw));
   const packets:Packet[]=format===2?[decoded]:decoded?.packets;
   if(!Array.isArray(packets)||!packets.length)throw Error('invalidPacket');
   for(const packet of packets)validate(packet,format);
   if(format<5&&packets.length>1&&packets.some(packet=>packet.count!==1))throw Error('invalidPacket');
-  return packets;
+  return {packets,rawSize:raw.byteLength,bytes:new Map()};
+}
+function decodedCache(){
+  const limit=64*1024*1024;
+  const entries=new Map<number,{item:Item;format:MailFormat;decoded:DecodedMail;size:number}>();
+  let used=0;
+  function get(item:Item,format:MailFormat){
+    const entry=entries.get(item.uid);
+    return entry?.format===format&&entry.item.source===item.source&&entry.item.payload===item.payload?entry.decoded:undefined;
+  }
+  function forget(item:Item){
+    const entry=entries.get(item.uid);
+    if(entry?.item.payload!==item.payload)return;
+    used-=entry.size;
+    entries.delete(item.uid);
+  }
+  function canKeepBodies(item:Item,decoded:DecodedMail){
+    const bodyBytes=decoded.packets.reduce((size,packet)=>size+Math.floor(packet.body.length*3/4),0);
+    return !entries.has(item.uid)&&2*(decoded.rawSize+item.payload.length)+bodyBytes<=limit-used;
+  }
+  function put(item:Item,format:MailFormat,decoded:DecodedMail){
+    let size=2*(decoded.rawSize+item.payload.length);
+    for(const bytes of decoded.bytes.values())size+=bytes.byteLength;
+    if(size>limit-used||entries.has(item.uid))return;
+    entries.set(item.uid,{item,format,decoded,size});
+    used+=size;
+  }
+  return {get,forget,put,canKeepBodies,clear(){entries.clear();used=0;}};
 }
 function isInvalidMailPacket(error:unknown){
   return error instanceof InvalidMailPacket||error instanceof SyntaxError||
@@ -92,25 +119,46 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
   const prefix=await journalKey(folder,account,fingerprint);
   const db=await openStore();
   const mailCache=prefix+':mail-page:';
+  const sessionId=crypto.randomUUID();
   try {
     await clearMailCache(db,mailCache);
-    const state:Journal=await storeValue<Journal|undefined>(db,prefix,'get')??{device:crypto.randomUUID(),known:{},seen:{},cursor:0,validity:null};
-    const incomplete=state.incomplete??={};
-    const waiting=state.waiting??={};
-    const obsolete=state.obsolete??={};
-    const save=()=>storeValue<void>(db,prefix,'put',state);
+    const previous=await readJournal(db,prefix);
+    const {state,save}=trackJournal(db,prefix,previous??{device:crypto.randomUUID(),known:{},seen:{},cursor:0,validity:null},!!previous);
+    state.incomplete??={};
+    const incomplete=state.incomplete;
+    state.waiting??={};
+    const waiting=state.waiting;
+    state.obsolete??={};
+    const obsolete=state.obsolete;
+    const staging=stagedMail(db,prefix);
+    const active=new Set(Object.keys(waiting).map(id=>prefix+':waiting:'+id));
+    for(const [transfer,parts] of Object.entries(incomplete))
+      for(const part of parts)active.add(prefix+':'+transfer+':'+part);
+    await staging.prune(active);
     if(!state.headerScan){state.cursor=0;state.headerScan=true;}
     await save();
     let sent=0;
     const applied={updated:0,removed:0,conflict:0};
     const record=(outcome:Awaited<ReturnType<typeof apply>>)=>{if(outcome&&outcome!=='deferred')applied[outcome]++;};
+    state.sentParts??={};
+    const sentParts=state.sentParts;
     let sendingLimit:number|undefined;
     const {ignore:initialIgnore,skipped,rules}=await collect(files,state,limit,full,async batch=>{
-      sendingLimit??=Math.min(mailLimit,(await serverMailLimit(account))??mailLimit);
+      sendingLimit??=Math.min(mailLimit,(await serverMailLimit(account,sessionId))??mailLimit);
       await sendBatch(key,batch,async wire=>{
         progress('Отправка пакета');
-        await sendWorkspacePacket(account,batchSource,wire);
-      },sendingLimit);
+        await sendWorkspacePacket(account,batchSource,wire,sessionId);
+      },sendingLimit,{
+        confirmed:({id,layout,part})=>sentParts[id]?.layout===layout&&sentParts[id].parts.includes(part),
+        async confirm(parts){
+          for(const {id,layout,part} of parts){
+            const existing=sentParts[id];
+            const accepted=existing?.layout===layout?existing.parts:[];
+            if(!accepted.includes(part))sentParts[id]={layout,parts:[...accepted,part]};
+          }
+          await save();
+        }
+      });
       sent+=batch.length;
     },save);
     const policy=JSON.stringify([rules,limit]);
@@ -118,10 +166,18 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
     let ignore=initialIgnore;
     let excluded=skipped;
     const invalid=new Map<number,MailFailure>();
+    const decoded=decodedCache();
+    async function stagedMessage(item:Item,format:MailFormat){
+      const existing=decoded.get(item,format);
+      if(existing)return existing;
+      const parsed=await readMessage(item,key,format);
+      decoded.put(item,format,parsed);
+      return parsed;
+    }
     async function* incoming(page:Page,boundary:number,applying:boolean,cached=false){
       function reject(uid:number,reason:MailFailure){
         invalid.set(uid,reason);
-        if(applying)(state.invalidMail??={})[uid]=reason;
+        if(applying){state.invalidMail??={};state.invalidMail[uid]=reason;}
       }
       for(const {uid,source} of page.invalidMessages??[]){
         if(uid<=boundary&&(!source||formats.has(source)))reject(uid,'invalidMessage');
@@ -134,21 +190,29 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
           reject(item.uid,'invalidPacket');
           continue;
         }
-        let packets:Packet[];
+        let parsed:DecodedMail;
         try {
-          packets=await readMessage(item,key,format);
+          const existing=cached?decoded.get(item,format):undefined;
+          parsed=existing??await readMessage(item,key,format);
           if(!cached){
-            for(const packet of packets){
+            const keepBodies=decoded.canKeepBodies(item,parsed);
+            for(const packet of parsed.packets){
               const bytes=packetBytes(packet,packet.partSize??partSizes[format]);
               if(packet.count===1&&packet.event.op==='file'&&await digest(bytes)!==packet.event.hash)throw Error('invalidFile');
+              if(keepBodies)parsed.bytes.set(packet,bytes);
             }
+            decoded.put(item,format,parsed);
           }
         }catch(error){
           if(!isInvalidMailPacket(error))throw error;
           reject(item.uid,'invalidPacket');
           continue;
         }
-        for(const packet of packets)yield {item,packet,format};
+        try{
+          for(const packet of parsed.packets)yield {item,packet,format,bytes:parsed.bytes.get(packet)};
+        }finally{
+          if(applying)decoded.forget(item);
+        }
       }
     }
     function retireParts(id:string,stagedKeys:string[]){
@@ -158,18 +222,18 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
         delete incomplete[transfer];
       }
     }
-    async function receive(item:Item,packet:Packet,format:MailFormat){
+    async function receive(item:Item,packet:Packet,format:MailFormat,verified?:Uint8Array<ArrayBuffer>){
       const event=packet.event;
       if(state.seen[event.id])return;
       const retired=obsolete[event.id];
       if(event.op==='file'&&retired?.path===event.path&&(!retired.device||retired.device===event.device))return;
       if(!safePath(event.path)||ignore(event.path)||event.size>limit){excluded++;return;}
       const size=packet.partSize??partSizes[format];
-      let bytes=packetBytes(packet,size);
+      let bytes=verified??packetBytes(packet,size);
       if(packet.count>1){
         const transfer=transferKey(event.id,format,packet.partSize);
         const stage=prefix+':'+transfer+':';
-        await storeValue(db,stage+packet.part,'put',item);
+        await staging.put(stage+packet.part,item);
         const prior=incomplete[transfer];
         const arrived=Array.isArray(prior)?prior:[];
         if(!arrived.includes(packet.part))arrived.push(packet.part);
@@ -177,12 +241,13 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
         if(arrived.length!==packet.count)return;
         bytes=new Uint8Array(event.size);
         for(let part=0;part<packet.count;part++){
-          const saved=await storeValue<Item|undefined>(db,stage+part,'get');
+          const saved=await staging.read(stage+part);
           if(!saved)throw Error('missingStagedPart');
-          const block=(await readMessage(saved,key,format)).find(candidate=>candidate.event.id===event.id&&candidate.part===part&&candidate.partSize===packet.partSize);
+          const parsed=await stagedMessage(saved,format);
+          const block=parsed.packets.find(candidate=>candidate.event.id===event.id&&candidate.part===part&&candidate.partSize===packet.partSize);
           if(!block||block.part!==part||block.count!==packet.count||
             JSON.stringify(block.event)!==JSON.stringify(event))throw Error('invalidParts');
-          bytes.set(packetBytes(block,size),part*size);
+          bytes.set(parsed.bytes.get(block)??packetBytes(block,size),part*size);
         }
       }
       progress('Получение пакета');
@@ -190,7 +255,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       const waitingKey=prefix+':waiting:'+event.id;
       if(outcome==='deferred'){
         if(!waiting[event.id]){
-          await storeValue(db,waitingKey,'put',item);
+          await staging.put(waitingKey,item);
           waiting[event.id]={format,path:event.path,size:event.size};
           await save();
         }
@@ -215,8 +280,8 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       }
       await save();
       if(event.path!=='.tesseraignore')await applyDeferredRemovals(files,state,ignore,record,save);
-      for(const stagedKey of stagedKeys)await storeValue(db,stagedKey,'delete');
-      if(wasWaiting)await storeValue(db,waitingKey,'delete');
+      for(const stagedKey of stagedKeys)await staging.remove(stagedKey);
+      if(wasWaiting)await staging.remove(waitingKey);
     }
     // Discover incoming rules before materializing any other files from this mailbox snapshot.
     let scanned=state.cursor;
@@ -224,18 +289,18 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
     let cacheAvailable=true;
     for(;;){
       progress('Проверка входящих писем');
-      const page=await fetchWorkspacePage(account,scanned);
+      const page=await fetchWorkspacePage(account,scanned,sessionId);
       if(state.validity!==null&&state.validity!==page.uidValidity){
         scanned=0;cacheStart=0;state.cursor=0;state.validity=page.uidValidity;
-        invalid.clear();delete state.invalidMail;
+        invalid.clear();decoded.clear();delete state.invalidMail;
         await clearMailCache(db,mailCache);await save();continue;
       }
       state.validity=page.uidValidity;
       const next=Number(page.lastFetchedUid);
       if(!Number.isSafeInteger(next)||next<scanned)throw Error('invalidCursor');
       if(next===scanned)break;
-      for await(const {item,packet,format} of incoming(page,next,false)){
-        if(packet.event.path==='.tesseraignore')await receive(item,packet,format);
+      for await(const {item,packet,format,bytes} of incoming(page,next,false)){
+        if(packet.event.path==='.tesseraignore')await receive(item,packet,format,bytes);
       }
       if(cacheAvailable){
         try{await storeValue(db,mailCache+scanned,'put',page);}
@@ -256,27 +321,28 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
     while(state.cursor<scanned){
       const cursor=state.cursor;
       const cached=await storeValue<Page|undefined>(db,mailCache+cursor,'get');
-      const page=cached??await fetchWorkspacePage(account,cursor);
+      const page=cached??await fetchWorkspacePage(account,cursor,sessionId);
       // A changed ignore policy can rewind before the cached range.
       const boundary=cursor<cacheStart?cacheStart:scanned;
       if(page.uidValidity!==state.validity)throw Error('mailboxChanged');
-      for await(const {item,packet,format} of incoming(page,boundary,true,!!cached)){
-        if(packet.event.path!=='.tesseraignore')await receive(item,packet,format);
+      for await(const {item,packet,format,bytes} of incoming(page,boundary,true,!!cached)){
+        if(packet.event.path!=='.tesseraignore')await receive(item,packet,format,bytes);
       }
       const next=Number(page.lastFetchedUid);
       if(!Number.isSafeInteger(next)||next<=state.cursor)throw Error('invalidCursor');
       state.cursor=Math.min(boundary,next);await save();
       if(cached)await storeValue(db,mailCache+cursor,'delete');
     }
+    decoded.clear();
     await applyDeferredRemovals(files,state,ignore,record,save);
     let appliedFromQueue:boolean;
     do{
       appliedFromQueue=false;
       for(const [id,entry] of Object.entries(waiting)){
         if(ignore(entry.path)||entry.size>limit)continue;
-        const saved=await storeValue<Item|undefined>(db,prefix+':waiting:'+id,'get');
+        const saved=await staging.read(prefix+':waiting:'+id);
         if(!saved)throw Error('missingStagedChange');
-        const packet=(await readMessage(saved,key,entry.format)).find(candidate=>candidate.event.id===id);
+        const packet=(await stagedMessage(saved,entry.format)).packets.find(candidate=>candidate.event.id===id);
         if(!packet)throw Error('invalidPacket');
         await receive(saved,packet,entry.format);
         if(!waiting[id])appliedFromQueue=true;
@@ -287,6 +353,10 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       deferred:Object.values(state.deferredRemovals??{}).filter(event=>!ignore(event.path)).length,
       waiting:Object.values(waiting).filter(entry=>!ignore(entry.path)&&entry.size<=limit).length};
   }finally{
-    try{await clearMailCache(db,mailCache);}finally{db.close();}
+    await closeMailSession(sessionId).catch(()=>undefined);
+    // Committed deltas remain recoverable if optional compaction fails.
+    try{await compactJournal(db,prefix).catch(()=>undefined);}finally{
+      try{await clearMailCache(db,mailCache);}finally{db.close();}
+    }
   }
 }

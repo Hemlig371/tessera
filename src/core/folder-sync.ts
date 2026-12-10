@@ -5,10 +5,12 @@ export type Operation = {op:'file'|'remove'|'dir'|'rmdir';id:string;device:strin
 type Known = FileRevision & {dir:boolean;deleted:boolean;origin?:Pick<Operation,'base'|'device'|'supersedes'>};
 export type State = {
   device:string; known:Record<string,Known>; seen:Record<string,boolean>;
+  sentParts?:Record<string,{layout:string;parts:number[]}>;
   outgoing?:Record<string,Operation>; deferredRemovals?:Record<string,Operation>;
 };
 export type Files = {
   list(excluded?:readonly string[],parent?:string):Promise<Entry[]>; read(path:string):Promise<Uint8Array<ArrayBuffer>>;
+  hashes?(paths:readonly string[],limit:number):Promise<(string|null)[]>;
   kind(path:string):Promise<'file'|'dir'|null>;
   write(path:string,data:Uint8Array<ArrayBuffer>,expected:string|null):Promise<void>;
   mkdir(path:string):Promise<void>; remove(path:string,expected:string):Promise<void>; rmdir(path:string):Promise<void>
@@ -62,17 +64,41 @@ export async function scan(files:Files,limit:number){
   const skipped=listing.filter(row=>oversized.has(row.path) && !excluded(row.path)).length;
   return {listing,rules,ignore,present,skipped};
 }
+async function* fileChecks(files:Files,listing:readonly Entry[],limit:number,shouldHash:(row:Entry)=>boolean,signal?:AbortSignal){
+  for(let offset=0;offset<listing.length;offset+=32){
+    signal?.throwIfAborted();
+    const rows=listing.slice(offset,offset+32);
+    const candidates=files.hashes?rows.filter(shouldHash):[];
+    const hashes=candidates.length?await files.hashes!(candidates.map(row=>row.path),limit):[];
+    if(hashes.length!==candidates.length||hashes.some(hash=>hash!==null&&!/^[0-9a-f]{64}$/.test(hash)))throw Error('workspaceUnavailable');
+    const results=new Map(candidates.map((row,index)=>[row,hashes[index]!]));
+    for(const row of rows){
+      signal?.throwIfAborted();
+      yield {row,hash:results.get(row)};
+    }
+  }
+}
+
 export async function hasLocalChanges(files:Files,state:Pick<State,'known'|'outgoing'>,limit:number,signal?:AbortSignal){
   const {listing,ignore,present}=await scan(files,limit);
   for(const [path,revision] of Object.entries(state.known)){
     if(!revision.deleted&&!ignore(path)&&!present.has(path))return true;
   }
+  const candidates:Entry[]=[];
   for(const row of listing){
     signal?.throwIfAborted();
     if(ignore(row.path)||!safePath(row.path))continue;
     const revision=state.known[row.path];
     if(!revision||revision.deleted||revision.dir!==row.dir||state.outgoing?.[row.path])return true;
-    if(row.dir)continue;
+    if(!row.dir)candidates.push(row);
+  }
+  for await(const {row,hash} of fileChecks(files,candidates,limit,()=>true,signal)){
+    const revision=state.known[row.path]!;
+    if(hash===null)continue;
+    if(hash!==undefined){
+      if(hash!==revision.hash)return true;
+      continue;
+    }
     const bytes=await files.read(row.path);
     if(bytes.length<=limit&&await digest(bytes)!==revision.hash)return true;
   }
@@ -82,7 +108,8 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
   send:(batch:readonly Transfer[])=>Promise<void>,save:()=>Promise<void>) {
   const {listing,rules,ignore,present,skipped:oversized}=await scan(files,limit);
   let skipped=oversized;
-  const outgoing=state.outgoing??={};
+  state.outgoing??={};
+  const outgoing=state.outgoing;
   const batch:Transfer[]=[];
   const encoder=new TextEncoder();
   let batchBytes=0;
@@ -92,6 +119,7 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
     await send(batch);
     for(const {event} of batch){
       delete outgoing[event.path];
+      if(state.sentParts)delete state.sentParts[event.id];
       state.known[event.path]=known(event);
       state.seen[event.id]=true;
     }
@@ -121,19 +149,25 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
     }
     const size=bytes.length+encoder.encode(JSON.stringify(event)).length;
     if(batchBytes+size>batchBudget)await flush();
+    if(pending&&pending.id!==event.id&&state.sentParts)delete state.sentParts[pending.id];
     outgoing[path]=event;
     batch.push({event,bytes});
     batchBytes+=size;
     if(batchBytes>=batchBudget)await flush();
   }
   // Remove absent descendants before publishing a file that replaces their directory.
-  for(const [path,prev] of Object.entries(state.known).sort(([a],[b])=>b.length-a.length)){
-    if(!prev.deleted && !ignore(path) && !present.has(path))
-      await publish(path,prev.dir?'rmdir':'remove','',Date.now(),new Uint8Array());
-  }
-  for(const row of listing) {
+  const removed=Object.entries(state.known)
+    .filter(([path,prev])=>!prev.deleted&&!present.has(path)&&!ignore(path))
+    .sort(([a],[b])=>b.length-a.length);
+  for(const [path,prev] of removed)
+    await publish(path,prev.dir?'rmdir':'remove','',Date.now(),new Uint8Array());
+  const shouldHash=(row:Entry)=>!full&&!row.dir&&!ignore(row.path)&&safePath(row.path)&&
+    !!state.known[row.path]&&!state.known[row.path]!.deleted&&!state.known[row.path]!.dir&&!outgoing[row.path];
+  for await(const {row,hash} of fileChecks(files,listing,limit,shouldHash)){
     if(ignore(row.path))continue;
     if(!safePath(row.path)||(!row.dir && row.size>limit)){skipped++;continue;}
+    if(hash===null){skipped++;continue;}
+    if(hash!==undefined&&hash===state.known[row.path]?.hash)continue;
     const bytes=row.dir?new Uint8Array():await files.read(row.path);
     if(bytes.length>limit){skipped++;continue;}
     await publish(row.path,row.dir?'dir':'file',row.dir?'':await digest(bytes),row.time,bytes);

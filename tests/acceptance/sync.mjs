@@ -2,12 +2,15 @@
 // Adapters replace OS dialogs, keychains and mail delivery.
 import {tlsMail} from './tls-mail.mjs';
 import {chromium} from 'playwright';
-import {mkdtemp,mkdir,writeFile,readFile,readdir,stat,rm,unlink,rmdir} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,readdir,stat,rm,unlink,rmdir,utimes} from 'node:fs/promises';
 import {createHash,randomBytes} from 'node:crypto';
 import {join,dirname} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createServer} from 'node:http';
 import assert from 'node:assert/strict';
+import {installCounters,runSyncPerformance} from './sync-performance.mjs';
+
+const performanceMode=process.argv.includes('--performance');
 
 const temp=await mkdtemp(join(tmpdir(),'tessera-sync-'));
 const server=createServer(async(req,res)=>{
@@ -20,7 +23,7 @@ const server=createServer(async(req,res)=>{
 });
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||undefined,args:['--no-sandbox']});
-const tls=process.env.TESSERA_TEST_CA?tlsMail(temp,process.env.TESSERA_TEST_CA):null;
+const tls=!performanceMode&&process.env.TESSERA_TEST_CA?tlsMail(temp,process.env.TESSERA_TEST_CA):null;
 const messages=[];
 let cutoff=Infinity;
 let sendFailure;
@@ -34,17 +37,28 @@ async function device(name,oneShot){
   const reports=[];
   const fetches=[];
   const smtpProfiles=[];
+  let metrics;
+  let started;
   if(oneShot){
     secrets.set('mail-credentials',JSON.stringify({address:'test@mail.ru',password:'local-test-only'}));
     secrets.set('group-key',oneShot);
     await writeFile(join(dir,'one-shot.txt'),'one shot');
   }
   await page.exposeFunction('nativeInvoke',async(cmd,arg)=>{
+    if(metrics){
+      const label=cmd==='workspace_io'?arg.op:cmd;
+      metrics.calls[label]=(metrics.calls[label]??0)+1;
+      if(cmd==='sync_mail_send'){
+        metrics.firstSendMs??=globalThis.performance.now()-started;
+        metrics.offeredPayloadChars+=arg.args.payload.length;
+      }
+    }
     if(cmd==='workspace_launch_mode')return !!oneShot;
     if(cmd==='workspace_report_sync'){reports.push(arg.message);return;}
     if(cmd==='workspace_choose')return dir;
     if(cmd==='sync_secret_load')return secrets.get(arg.name)||null;
     if(cmd==='sync_secret_store'){secrets.set(arg.name,arg.value);return;}
+    if(cmd==='sync_mail_close')return;
     if(cmd==='sync_mail_smtp_size'){
       const {smtpHost,smtpPort,smtpSecurity,user}=arg.args;
       smtpProfiles.push({smtpHost,smtpPort,smtpSecurity,user});
@@ -63,7 +77,18 @@ async function device(name,oneShot){
       fetches.push(arg.args.afterUid);
       if(tls)return tls.fetch(arg.args.afterUid,cutoff);
       if(arg.args.afterUid>=failFetchAfter)throw Error('mailTimeout');
+      let budget=22*1024*1024;
       const batch=messages.filter(m=>m.uid>arg.args.afterUid&&m.uid<=cutoff).slice(0,arg.args.limit);
+      const overflow=batch.findIndex(message=>{
+        const length=message.payload?.length??0;
+        budget-=length+2*Math.ceil(length/76)+4096;
+        return budget<0;
+      });
+      if(overflow>=0)batch.length=overflow;
+      if(failFetchAfter!==Infinity){
+        const boundary=batch.findIndex(message=>message.uid>failFetchAfter);
+        if(boundary>=0)batch.length=boundary;
+      }
       return {uidValidity:'1',lastFetchedUid:String(batch.at(-1)?.uid??arg.args.afterUid),
         messages:batch.filter(m=>!m.invalid),
         invalidMessages:batch.filter(m=>m.invalid).map(({uid,source})=>({uid,source}))};
@@ -91,7 +116,21 @@ async function device(name,oneShot){
       await walk(arg.path?arg.path+'/':'');
       return rows;
     }
-    case 'read': return (await readFile(path)).toString('base64');
+    case 'hashes': {
+      const {paths,limit}=JSON.parse(arg.data);
+      const hashes=[];
+      for(const path of paths){
+        const bytes=await readFile(join(dir,path));
+        if(metrics)metrics.hashBytes=(metrics.hashBytes??0)+bytes.length;
+        hashes.push(bytes.length>limit?null:createHash('sha256').update(bytes).digest('hex'));
+      }
+      return hashes;
+    }
+    case 'read': {
+      const data=await readFile(path);
+      if(metrics)metrics.readBytes+=data.length;
+      return data.toString('base64');
+    }
     case 'rmdir': await rmdir(path);return;
     case 'mkdir': await mkdir(path,{recursive:true}); return;
     case 'write':
@@ -105,12 +144,19 @@ async function device(name,oneShot){
     throw Error('Unknown operation');
   });
   await page.addInitScript(()=>window.__TAURI_INTERNALS__={invoke:(cmd,args)=>window.nativeInvoke(cmd,args)});
+  if(performanceMode)await page.addInitScript(installCounters);
   await page.goto('http://127.0.0.1:'+server.address().port);
   if(!oneShot){
     await page.getByLabel('Почтовый адрес').fill('test@mail.ru');
     await page.getByLabel('Пароль приложения').fill('local-test-only');
   }
-  return {dir,page,reports,fetches,smtpProfiles};
+  return {dir,page,reports,fetches,smtpProfiles,
+    startMetrics(){
+      metrics={calls:{},firstSendMs:null,readBytes:0,offeredPayloadChars:0};
+      started=globalThis.performance.now();
+    },
+    finishMetrics(){const result=metrics;metrics=undefined;return result;}
+  };
 }
 async function syncStatus(d,timeout){
   await d.page.getByRole('button',{name:'Синхронизировать',exact:true}).click();
@@ -122,7 +168,112 @@ async function sync(d,timeout){
   assert.match(status,/Почта приняла:/);
   return status;
 }
-try{
+async function journalSnapshot(page){
+  return page.evaluate(async()=>{
+    const db=await new Promise((resolve,reject)=>{
+      const request=window.indexedDB.open('workspace-files-v1',1);
+      request.onsuccess=()=>resolve(request.result);
+      request.onerror=()=>reject(request.error);
+    });
+    try{
+      return await new Promise((resolve,reject)=>{
+        const tx=db.transaction('sync','readonly');
+        const store=tx.objectStore('sync');
+        const keys=store.getAllKeys();
+        const values=store.getAll();
+        tx.oncomplete=()=>{
+          const index=keys.result.findIndex(key=>typeof key==='string'&&!key.includes(':'));
+          const prefix=keys.result[index];
+          const snapshot=values.result[index];
+          const deltas=keys.result.flatMap((key,i)=>Array.isArray(key)&&key[0]===prefix?[values.result[i]]:[]);
+          const known={...snapshot?.known};
+          for(const row of deltas){
+            if(row.map!=='known')continue;
+            if(row.value===undefined)delete known[row.key];
+            else known[row.key]=row.value;
+          }
+          const staged=keys.result.filter(key=>Array.isArray(key)&&key[0].endsWith(':staged-mail'));
+          resolve({snapshot,known,deltas:deltas.length,
+            stagedBodies:staged.filter(key=>key[1]==='body').length,
+            stagedSlots:staged.filter(key=>key[1]==='slot').length});
+        };
+        tx.onabort=()=>reject(tx.error);
+      });
+    }finally{db.close();}
+  });
+}
+
+async function journalRecovery(){
+  const deviceWithJournal=await device('journal-recovery');
+  const {page,dir}=deviceWithJournal;
+  await page.getByRole('button',{name:'Создать ключ'}).click();
+  await writeFile(join(dir,'old.txt'),'old');
+  await sync(deviceWithJournal);
+  const old=await journalSnapshot(page);
+  assert.ok(old.snapshot.known['old.txt']);
+  assert.equal(old.deltas,0);
+
+  await writeFile(join(dir,'delta.txt'),'delta');
+  await sync(deviceWithJournal);
+  const delta=await journalSnapshot(page);
+  assert.deepEqual(delta.snapshot,old.snapshot);
+  assert.ok(delta.known['delta.txt']);
+  assert.ok(delta.deltas>0);
+  await page.reload();
+  const afterReload=messages.length;
+  assert.match(await sync(deviceWithJournal),/Почта приняла: 0/);
+  assert.equal(messages.length,afterReload);
+
+  await page.evaluate(async()=>{
+    const db=await new Promise((resolve,reject)=>{
+      const request=window.indexedDB.open('workspace-files-v1',1);
+      request.onsuccess=()=>resolve(request.result);
+      request.onerror=()=>reject(request.error);
+    });
+    try{
+      await new Promise((resolve,reject)=>{
+        const tx=db.transaction('sync','readwrite');
+        const store=tx.objectStore('sync');
+        const keys=store.getAllKeys();
+        keys.onsuccess=()=>{
+          const prefix=keys.result.find(key=>typeof key==='string'&&!key.includes(':'));
+          for(let index=0;index<1024;index++){
+            const key='obsolete-'+index;
+            store.put({map:'outgoing',key},[prefix,'map','outgoing',key]);
+          }
+        };
+        tx.oncomplete=resolve;
+        tx.onabort=()=>reject(tx.error);
+      });
+    }finally{db.close();}
+    const put=window.IDBObjectStore.prototype.put;
+    window.IDBObjectStore.prototype.put=function(value,key){
+      const request=put.call(this,value,key);
+      if(typeof key==='string'&&!key.includes(':')&&value?.known){
+        window.IDBObjectStore.prototype.put=put;
+        this.transaction.abort();
+      }
+      return request;
+    };
+  });
+  const letters=messages.length;
+  await writeFile(join(dir,'new.txt'),'new');
+  assert.match(await sync(deviceWithJournal),/Почта приняла: 1/);
+  const interrupted=await journalSnapshot(page);
+  assert.deepEqual(interrupted.snapshot,old.snapshot);
+  assert.ok(interrupted.deltas>0);
+  assert.equal(messages.length,letters+1);
+
+  assert.match(await sync(deviceWithJournal),/Почта приняла: 0/);
+  const recovered=await journalSnapshot(page);
+  assert.equal(recovered.deltas,0);
+  assert.ok(recovered.snapshot.known['new.txt']);
+  assert.equal(recovered.snapshot.device,old.snapshot.device);
+  assert.equal(messages.length,letters+1);
+  await page.context().close();
+}
+
+async function runRegression(){
   const left=await device('pc'),right=await device('phone');
   await left.page.getByRole('button',{name:'Создать ключ'}).click();
   const key=await left.page.getByLabel('Ключ пространства').inputValue();
@@ -287,6 +438,34 @@ try{
     for(const format of [2,3])await inject('legacy-'+format+'.txt',{format});
     await sync(right);
     for(const format of [2,3])assert.equal(await readFile(join(right.dir,'legacy-'+format+'.txt'),'utf8'),'original format');
+    const sharedData=Buffer.alloc(1025,65);
+    const sharedHash=createHash('sha256').update('tessera-batch-v5:'+fingerprint).digest('hex');
+    const sharedSource=sharedHash.slice(0,32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,'$1-$2-$3-$4-$5');
+    const sharedDevice=crypto.randomUUID();
+    const sharedEvents=['shared-a.dat','shared-b.dat'].map(path=>({
+      op:'file',id:crypto.randomUUID(),device:sharedDevice,path,base:null,time:1,
+      size:sharedData.length,hash:createHash('sha256').update(sharedData).digest('hex')
+    }));
+    async function injectShared(part){
+      const header=Buffer.from('TESSERA5'),iv=randomBytes(12);
+      const packets=sharedEvents.map(event=>({event,part,count:2,partSize:1024,
+        body:sharedData.subarray(part*1024,(part+1)*1024).toString('base64')}));
+      const payload=Buffer.concat([Buffer.of(0),Buffer.from(JSON.stringify({packets}))]);
+      const sealed=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:header},legacyKey,payload);
+      messages.push({uid:messages.length+1,source:sharedSource,payload:Buffer.concat([header,iv,Buffer.from(sealed)]).toString('base64')});
+    }
+    await injectShared(0);
+    assert.match(await sync(right),/Не все части получены: 2/);
+    const staged=await journalSnapshot(right.page);
+    assert.equal(staged.stagedBodies,1);
+    assert.equal(staged.stagedSlots,2);
+    await right.page.reload();
+    assert.equal((await journalSnapshot(right.page)).stagedSlots,2);
+    await injectShared(1);
+    assert.match(await sync(right),/Обновлено: 2/);
+    for(const event of sharedEvents)assert.deepEqual(await readFile(join(right.dir,event.path)),sharedData);
+    assert.equal((await journalSnapshot(right.page)).stagedBodies,0);
+
     const directory=await inject('waiting',{op:'dir',data:Buffer.alloc(0)});
     const oldChild=await inject('waiting/child.txt',{data:Buffer.from('must stay until removal')});
     await sync(right);
@@ -392,5 +571,29 @@ try{
     assert.equal(await readFile(join(receiver.dir,'after.txt'),'utf8'),'after');
     assert.doesNotMatch(await sync(receiver),/Повреждённых писем пропущено/);
   }
+  if(!tls){
+    const sameMetadata=await device('content-hash');
+    await sameMetadata.page.getByRole('button',{name:'Создать ключ'}).click();
+    const path=join(sameMetadata.dir,'same.txt');
+    const fixedTimestamp=new Date('2025-01-01T00:00:00Z');
+    await writeFile(path,'aaa');
+    await utimes(path,fixedTimestamp,fixedTimestamp);
+    assert.match(await sync(sameMetadata),/Почта приняла: 1/);
+    await writeFile(path,'bbb');
+    await utimes(path,fixedTimestamp,fixedTimestamp);
+    assert.match(await sync(sameMetadata),/Почта приняла: 1/);
+    const snapshot=await journalSnapshot(sameMetadata.page);
+    assert.equal(snapshot.known['same.txt'].hash,createHash('sha256').update('bbb').digest('hex'));
+    await sameMetadata.page.context().close();
+  }
+  if(!tls)await journalRecovery();
   console.log('UI sync regression scenarios passed.');
+}
+try{
+  if(performanceMode){
+    await runSyncPerformance({
+      device,syncStatus,messages,
+      interruptAfter(accepted){failAfter=accepted;},
+    });
+  }else await runRegression();
 }finally{await browser.close();server.close();await rm(temp,{recursive:true,force:true});}

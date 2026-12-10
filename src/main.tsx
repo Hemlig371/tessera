@@ -25,6 +25,7 @@ function App(){
   const [localStatus,setLocalStatus]=useState('');
   const [quiet,setQuiet]=useState(false);
   const running=useRef(false);
+  const localCheck=useRef<{controller:AbortController;done:Promise<void>}|null>(null);
   const started=useRef(false);
   useEffect(()=>{(async()=>{
     try{
@@ -41,11 +42,12 @@ function App(){
   useEffect(()=>{
     if(!ready||!folder||!address||!key||settings||busy||status||quiet)return;
     const controller=new AbortController();
-    Promise.resolve().then(()=>checkLocalWorkspace(folder,mailAccount(address,password,connection),key,limit*1024*1024,controller.signal)).then(changed=>{
+    const check=Promise.resolve().then(()=>checkLocalWorkspace(folder,mailAccount(address,password,connection),key,limit*1024*1024,controller.signal)).then(changed=>{
       if(!controller.signal.aborted)setLocalStatus(changed?'Есть локальные изменения':'Локальных изменений нет');
     }).catch(()=>{
       if(!controller.signal.aborted)setLocalStatus('Не удалось проверить локальную папку');
     });
+    localCheck.current={controller,done:check};
     return ()=>controller.abort();
   },[ready,folder,address,password,connection,key,limit,settings,busy,status,quiet]);
   const runRequested=useEffectEvent(()=>{
@@ -77,6 +79,9 @@ function App(){
     let message:string;
     let close=false;
     try{
+      const pendingCheck=localCheck.current;
+      pendingCheck?.controller.abort();
+      await pendingCheck?.done;
       const account=mailAccount(address,password,connection);parseSyncInvitation(key);
       if(!Number.isInteger(limit)||limit<1||limit>64)throw Error('limit');
       const result=await withWorkspaceLock(async()=>{

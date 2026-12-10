@@ -22,43 +22,83 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
     else high=mid;
   }
   const maxBody=mailSize(low+wireOverhead)<=limit?low:-1;
-  async function pack(packets:readonly Packet[]){
-    const data=encoder.encode(JSON.stringify({packets}));
-    if(data.length<=packetLimit)return preparePacket(data,maxBody);
+  const prefix=encoder.encode('{"packets":[');
+  const suffix=encoder.encode(']}');
+  const overhead=prefix.length+suffix.length-1;
+  type Serialized={bytes:Uint8Array<ArrayBuffer>;prepared?:Uint8Array<ArrayBuffer>};
+  async function pack(packets:readonly Serialized[],start:number,end:number,length:number){
+    if(length>packetLimit)return;
+    const one=end===start+1?packets[start]:undefined;
+    if(one?.prepared)return one.prepared;
+    const data=new Uint8Array(length);
+    data.set(prefix);
+    let offset=prefix.length;
+    for(let i=start;i<end;i++){
+      if(i!==start)data[offset++]=44;
+      const bytes=packets[i]!.bytes;
+      data.set(bytes,offset);
+      offset+=bytes.length;
+    }
+    data.set(suffix,offset);
+    return preparePacket(data,maxBody);
   }
-  async function sendGrouped(packets:readonly Packet[]){
+  let estimate:number|undefined;
+  async function sendGrouped(packets:readonly Serialized[]){
+    const offsets=[0];
+    for(const packet of packets)offsets.push(offsets.at(-1)!+packet.bytes.length+1);
     let start=0;
     while(start<packets.length){
-      const all=await pack(packets.slice(start));
-      if(all){await send(await encryptPacket(key,all));return;}
-      if(start+1===packets.length)throw Error('packetTooLarge');
-      const first=packets[start]!;
-      const firstData=encoder.encode(JSON.stringify({packets:[first]}));
-      if(firstData.length>packetLimit)throw Error('packetTooLarge');
-      let payload=firstData.length<=maxBody?undefined:await preparePacket(firstData,maxBody);
-      if(firstData.length>maxBody&&!payload)throw Error('packetTooLarge');
-      let fit=start+1,oversized=packets.length;
-      while(fit+1<oversized){
-        const end=fit+Math.floor((oversized-fit)/2);
-        const candidate=await pack(packets.slice(start,end));
-        if(candidate){payload=candidate;fit=end;}
-        else oversized=end;
+      const size=(end:number)=>overhead+offsets[end]!-offsets[start]!;
+      const probe=(end:number)=>pack(packets,start,end,size(end));
+      let fit=start;
+      let fail:number;
+      let guess=packets.length;
+      let payload:Awaited<ReturnType<typeof probe>>;
+      if(estimate!==undefined){
+        let near=start+1,far=packets.length+1;
+        while(near+1<far){
+          const mid=Math.floor((near+far)/2);
+          if(size(mid)<=estimate)near=mid;
+          else far=mid;
+        }
+        guess=near;
       }
-      payload??=await preparePacket(firstData,maxBody);
+      // Grow from the previous successful byte count. Only the initial probe
+      // starts at the end of the queue, where highly compressible batches fit.
+      for(;;){
+        const candidate=await probe(guess);
+        if(!candidate){fail=guess;break;}
+        payload=candidate;
+        fit=guess;
+        if(fit===packets.length){fail=fit+1;break;}
+        guess=Math.min(packets.length,fit+Math.max(1,fit-start));
+      }
+      while(fit+1<fail){
+        const end=Math.floor((fit+fail)/2);
+        const candidate=await probe(end);
+        if(candidate){fit=end;payload=candidate;}
+        else fail=end;
+      }
       if(!payload)throw Error('packetTooLarge');
+      estimate=size(fit);
       await send(await encryptPacket(key,payload));
       start=fit;
     }
   }
-  let queued:Packet[]=[];
-  let queueBytes=16;
-  async function queue(packet:Packet,metadataSize:number){
-    const size=packet.body.length+metadataSize+80;
+  let queued:Serialized[]=[];
+  let queueBytes=overhead;
+  let preparedBytes=0;
+  async function queue(packet:Serialized){
+    const size=packet.bytes.length+1;
     if(queueBytes+size>packetLimit){
       await sendGrouped(queued);
       queued=[];
-      queueBytes=16;
+      queueBytes=overhead;
+      preparedBytes=0;
     }
+    const reserved=packet.prepared?.byteLength??0;
+    if(preparedBytes+reserved>mailSizeLimit)delete packet.prepared;
+    else preparedBytes+=reserved;
     queued.push(packet);
     queueBytes+=size;
   }
@@ -66,8 +106,12 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
     const metadataSize=encoder.encode(JSON.stringify(event)).length;
     if(4*Math.ceil(bytes.length/3)+metadataSize+96<=packetLimit){
       const whole={event,part:0,count:1,body:b64(bytes)};
-      if((limit>=mailSizeLimit&&bytes.length<=batchPartSize)||await pack([whole])){
-        await queue(whole,metadataSize);
+      const item:Serialized={bytes:encoder.encode(JSON.stringify(whole))};
+      if(!(limit>=mailSizeLimit&&bytes.length<=batchPartSize)){
+        item.prepared=await pack([item],0,1,overhead+item.bytes.length+1);
+      }
+      if((limit>=mailSizeLimit&&bytes.length<=batchPartSize)||item.prepared){
+        await queue(item);
         continue;
       }
     }
@@ -78,7 +122,7 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
     const count=Math.ceil(bytes.length/partSize);
     for(let part=0;part<count;part++){
       const body=b64(bytes.subarray(part*partSize,(part+1)*partSize));
-      await queue({event,part,count,body,partSize},metadataSize);
+      await queue({bytes:encoder.encode(JSON.stringify({event,part,count,body,partSize}))});
     }
   }
   await sendGrouped(queued);

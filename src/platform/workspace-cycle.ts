@@ -354,7 +354,8 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       waiting:Object.values(waiting).filter(entry=>!ignore(entry.path)&&entry.size<=limit).length};
   }finally{
     await closeMailSession(sessionId).catch(()=>undefined);
-    try{await compactJournal(db,prefix);}finally{
+    // Committed deltas remain recoverable if optional compaction fails.
+    try{await compactJournal(db,prefix).catch(()=>undefined);}finally{
       try{await clearMailCache(db,mailCache);}finally{db.close();}
     }
   }

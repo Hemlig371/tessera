@@ -6,7 +6,7 @@ import {parseSyncInvitation} from './core/sync-pairing';
 import {chooseFolder,currentFolder,finishWorkspace,withWorkspaceLock} from './platform/folder-files';
 import {syncSecretStore} from './platform/sync-secrets';
 import {hideQuietWindow,listenForSync,quietLaunch,reportSync} from './platform/sync-launch';
-import {checkLocalWorkspace,synchronize} from './platform/workspace-cycle';
+import {checkLocalWorkspace,prepareWorkspaceDowngrade,synchronize} from './platform/workspace-cycle';
 import './ui/workspace.css';
 
 function App(){
@@ -138,6 +138,23 @@ function App(){
       setBusy(false);
     }
   }
+  async function prepareDowngrade(){
+    if(running.current||!folder)return;
+    running.current=true;
+    setBusy(true);
+    try{
+      await withWorkspaceLock(async()=>{
+        if(await currentFolder()!==folder)throw Error('workspaceChanged');
+        await prepareWorkspaceDowngrade(folder,mailAccount(address,password,connection),key);
+      });
+      setStatus('Данные подготовлены. Закройте Tessera перед установкой старой версии.');
+    }catch{
+      setStatus('Не удалось подготовить данные. Повторите подготовку перед установкой старой версии.');
+    }finally{
+      running.current=false;
+      setBusy(false);
+    }
+  }
   const localSummary=ready&&folder&&address&&key&&!settings&&!quiet
     ?localStatus||'Проверка локальной папки'
     :'';
@@ -169,7 +186,8 @@ function App(){
       {mailLimitOptions.map(value=><option key={value} value={value}>{value}</option>)}
     </select></label>
     <label className="toggle"><input type="checkbox" defaultChecked={localStorage.getItem('auto-close')==='yes'} onChange={e=>localStorage.setItem('auto-close',e.target.checked?'yes':'no')}/>Закрыть Tessera после успешного обмена</label>
-    <button disabled={!folder||!key||!password||!address} onClick={()=>run(true)}>Отправить полный снимок</button></div>}</section>
+    <button disabled={!folder||!key||!password||!address} onClick={()=>run(true)}>Отправить полный снимок</button>
+    <button disabled={!folder||!key||!password||!address} onClick={prepareDowngrade}>Подготовить данные для старой версии</button></div>}</section>
     <button className="sync" disabled={!folder||!key||!password||!address} onClick={()=>run(false)}>Синхронизировать</button>
     </fieldset><p role="status">{status||localSummary}</p></main>;
 }

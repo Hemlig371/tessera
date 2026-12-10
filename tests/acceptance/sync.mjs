@@ -183,7 +183,10 @@ async function journalSnapshot(page){
         const values=store.getAll();
         tx.oncomplete=()=>{
           const index=keys.result.findIndex(key=>typeof key==='string'&&!key.includes(':'));
-          resolve({snapshot:values.result[index],deltas:keys.result.filter(Array.isArray).length});
+          const staged=keys.result.filter(key=>Array.isArray(key)&&key[0].endsWith(':staged-mail'));
+          resolve({snapshot:values.result[index],deltas:keys.result.filter(Array.isArray).length,
+            stagedBodies:staged.filter(key=>key[1]==='body').length,
+            stagedSlots:staged.filter(key=>key[1]==='slot').length});
         };
         tx.onabort=()=>reject(tx.error);
       });
@@ -394,6 +397,37 @@ async function runRegression(){
     for(const format of [2,3])await inject('legacy-'+format+'.txt',{format});
     await sync(right);
     for(const format of [2,3])assert.equal(await readFile(join(right.dir,'legacy-'+format+'.txt'),'utf8'),'original format');
+    const sharedData=Buffer.alloc(1025,65);
+    const sharedHash=createHash('sha256').update('tessera-batch-v5:'+fingerprint).digest('hex');
+    const sharedSource=sharedHash.slice(0,32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,'$1-$2-$3-$4-$5');
+    const sharedDevice=crypto.randomUUID();
+    const sharedEvents=['shared-a.dat','shared-b.dat'].map(path=>({
+      op:'file',id:crypto.randomUUID(),device:sharedDevice,path,base:null,time:1,
+      size:sharedData.length,hash:createHash('sha256').update(sharedData).digest('hex')
+    }));
+    async function injectShared(part){
+      const header=Buffer.from('TESSERA5'),iv=randomBytes(12);
+      const packets=sharedEvents.map(event=>({event,part,count:2,partSize:1024,
+        body:sharedData.subarray(part*1024,(part+1)*1024).toString('base64')}));
+      const payload=Buffer.concat([Buffer.of(0),Buffer.from(JSON.stringify({packets}))]);
+      const sealed=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:header},legacyKey,payload);
+      messages.push({uid:messages.length+1,source:sharedSource,payload:Buffer.concat([header,iv,Buffer.from(sealed)]).toString('base64')});
+    }
+    await injectShared(0);
+    assert.match(await sync(right),/Не все части получены: 2/);
+    const staged=await journalSnapshot(right.page);
+    assert.equal(staged.stagedBodies,1);
+    assert.equal(staged.stagedSlots,2);
+    await right.page.getByRole('button',{name:'Подключение',exact:true}).click();
+    await right.page.getByRole('button',{name:'Подготовить данные для старой версии'}).click();
+    await right.page.getByText('Данные подготовлены.',{exact:false}).waitFor();
+    assert.equal((await journalSnapshot(right.page)).stagedSlots,0);
+    await right.page.reload();
+    await injectShared(1);
+    assert.match(await sync(right),/Обновлено: 2/);
+    for(const event of sharedEvents)assert.deepEqual(await readFile(join(right.dir,event.path)),sharedData);
+    assert.equal((await journalSnapshot(right.page)).stagedBodies,0);
+
     const directory=await inject('waiting',{op:'dir',data:Buffer.alloc(0)});
     const oldChild=await inject('waiting/child.txt',{data:Buffer.from('must stay until removal')});
     await sync(right);

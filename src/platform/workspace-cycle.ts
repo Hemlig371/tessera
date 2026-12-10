@@ -1,3 +1,4 @@
+import {stagedMail} from './staged-mail';
 import {checkpointJournal,readJournal,trackJournal,type MailFailure} from './workspace-journal';
 import {apply,applyDeferredRemovals,collect,digest,hasLocalChanges,safePath,scan,type Packet} from '../core/folder-sync';
 import {parseSyncInvitation} from '../core/sync-pairing';
@@ -55,6 +56,15 @@ function transferKey(id:string,format:MailFormat,partSize?:number){
 function journalKey(folder:string,account:MailAccount,fingerprint:string){
   return digest(encoder.encode(JSON.stringify([folder,account.address.toLowerCase(),fingerprint,...(account.mailboxId?[account.mailboxId]:[])])));
 }
+export async function prepareWorkspaceDowngrade(folder:string,account:MailAccount,invitation:string){
+  const prefix=await journalKey(folder,account,await digest(parseSyncInvitation(invitation)));
+  const db=await openStore();
+  try{
+    await checkpointJournal(db,prefix);
+    await stagedMail(db,prefix).restoreLegacy();
+  }finally{db.close();}
+}
+
 export async function checkLocalWorkspace(folder:string,account:MailAccount,invitation:string,limit:number,signal?:AbortSignal){
   const prefix=await journalKey(folder,account,await digest(parseSyncInvitation(invitation)));
   const db=await openStore();
@@ -129,6 +139,11 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
     const waiting=state.waiting;
     state.obsolete??={};
     const obsolete=state.obsolete;
+    const staging=stagedMail(db,prefix);
+    const active=new Set(Object.keys(waiting).map(id=>prefix+':waiting:'+id));
+    for(const [transfer,parts] of Object.entries(incomplete))
+      for(const part of parts)active.add(prefix+':'+transfer+':'+part);
+    await staging.prune(active);
     if(!state.headerScan){state.cursor=0;state.headerScan=true;}
     await save();
     let sent=0;
@@ -227,7 +242,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       if(packet.count>1){
         const transfer=transferKey(event.id,format,packet.partSize);
         const stage=prefix+':'+transfer+':';
-        await storeValue(db,stage+packet.part,'put',item);
+        await staging.put(stage+packet.part,item);
         const prior=incomplete[transfer];
         const arrived=Array.isArray(prior)?prior:[];
         if(!arrived.includes(packet.part))arrived.push(packet.part);
@@ -235,7 +250,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
         if(arrived.length!==packet.count)return;
         bytes=new Uint8Array(event.size);
         for(let part=0;part<packet.count;part++){
-          const saved=await storeValue<Item|undefined>(db,stage+part,'get');
+          const saved=await staging.read(stage+part);
           if(!saved)throw Error('missingStagedPart');
           const parsed=await stagedMessage(saved,format);
           const block=parsed.packets.find(candidate=>candidate.event.id===event.id&&candidate.part===part&&candidate.partSize===packet.partSize);
@@ -249,7 +264,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       const waitingKey=prefix+':waiting:'+event.id;
       if(outcome==='deferred'){
         if(!waiting[event.id]){
-          await storeValue(db,waitingKey,'put',item);
+          await staging.put(waitingKey,item);
           waiting[event.id]={format,path:event.path,size:event.size};
           await save();
         }
@@ -274,8 +289,8 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       }
       await save();
       if(event.path!=='.tesseraignore')await applyDeferredRemovals(files,state,ignore,record,save);
-      for(const stagedKey of stagedKeys)await storeValue(db,stagedKey,'delete');
-      if(wasWaiting)await storeValue(db,waitingKey,'delete');
+      for(const stagedKey of stagedKeys)await staging.remove(stagedKey);
+      if(wasWaiting)await staging.remove(waitingKey);
     }
     // Discover incoming rules before materializing any other files from this mailbox snapshot.
     let scanned=state.cursor;
@@ -334,7 +349,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       appliedFromQueue=false;
       for(const [id,entry] of Object.entries(waiting)){
         if(ignore(entry.path)||entry.size>limit)continue;
-        const saved=await storeValue<Item|undefined>(db,prefix+':waiting:'+id,'get');
+        const saved=await staging.read(prefix+':waiting:'+id);
         if(!saved)throw Error('missingStagedChange');
         const packet=(await stagedMessage(saved,entry.format)).packets.find(candidate=>candidate.event.id===id);
         if(!packet)throw Error('invalidPacket');

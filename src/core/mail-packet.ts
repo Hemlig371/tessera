@@ -21,7 +21,17 @@ export async function preparePacket(bytes: Uint8Array<ArrayBuffer>, maxBody = pa
   if (bytes.length > packetLimit) throw new Error('Packet too large');
   const gzipLimit = Math.min(maxBody, bytes.length - 1);
   if (gzipLimit >= 0) {
-    const reader = new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip')).getReader();
+    let position = 0;
+    const input = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      pull(controller) {
+        // Bound each write so cancellation does not leave a whole candidate in gzip.
+        const end = Math.min(position + 64 * 1024, bytes.length);
+        controller.enqueue(bytes.subarray(position, end));
+        position = end;
+        if (position === bytes.length) controller.close();
+      }
+    });
+    const reader = input.pipeThrough(new CompressionStream('gzip')).getReader();
     const parts: Uint8Array[] = [];
     let length = 0;
     for (;;) {

@@ -1,7 +1,7 @@
 import {randomBytes} from 'node:crypto';
 import {gzipSync,gunzipSync} from 'node:zlib';
-import {expect,it} from 'vitest';
-import {importWorkspaceKey,openPacket,sealPacket} from '../../src/core/mail-packet';
+import {expect,it,vi} from 'vitest';
+import {importWorkspaceKey,openPacket,preparePacket,sealPacket} from '../../src/core/mail-packet';
 import {mailAccount} from '../../src/core/mail-account';
 import {mailSize,mailSizeLimit,packetBytes,sendBatch} from '../../src/core/mail-batch';
 import {digest,type Operation,type Packet} from '../../src/core/folder-sync';
@@ -80,4 +80,27 @@ it.each([2,3,4,5] as const)('opens legacy format %i envelopes',async format=>{
   const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:magic},key,payload);
   const wire=Uint8Array.of(...magic,...iv,...new Uint8Array(ciphertext));
   expect(await openPacket(key,wire,format)).toEqual(bytes);
+});
+
+it('stops feeding gzip once the MIME body budget is exceeded',async()=>{
+  const compression=globalThis.CompressionStream;
+  let inputBytes=0;
+  vi.stubGlobal('CompressionStream',new Proxy(compression,{construct(target,args){
+    const stream=Reflect.construct(target,args) as CompressionStream;
+    const writer=stream.writable.getWriter();
+    return {
+      readable:stream.readable,
+      writable:new WritableStream<Uint8Array>({
+        write(chunk){inputBytes+=chunk.length;return writer.write(chunk);},
+        close(){return writer.close();},
+        abort(reason){return writer.abort(reason);}
+      })
+    };
+  }}));
+  try{
+    const input=Uint8Array.from(randomBytes(1024*1024));
+    expect(await preparePacket(input,64*1024)).toBeUndefined();
+    expect(inputBytes).toBeGreaterThan(64*1024);
+    expect(inputBytes).toBeLessThan(input.length/2);
+  }finally{vi.unstubAllGlobals();}
 });

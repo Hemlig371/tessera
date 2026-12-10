@@ -6,7 +6,7 @@ export type Journal=State & {cursor:number;validity:string|null;policy?:string;h
   waiting?:Record<string,{format:MailFormat;path:string;size:number}>;
   obsolete?:Record<string,{path:string;device?:string}>;invalidMail?:Record<number,MailFailure>};
 
-const maps=['known','seen','outgoing','deferredRemovals','incomplete','waiting','obsolete','invalidMail'] as const;
+const maps=['known','seen','sentParts','outgoing','deferredRemovals','incomplete','waiting','obsolete','invalidMail'] as const;
 type MapName=typeof maps[number];
 type Row={map:MapName;key:string;value:unknown}|{head:Omit<Journal,MapName>};
 type JournalMap=Record<string,unknown>;

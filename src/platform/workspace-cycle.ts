@@ -134,13 +134,25 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
     let sent=0;
     const applied={updated:0,removed:0,conflict:0};
     const record=(outcome:Awaited<ReturnType<typeof apply>>)=>{if(outcome&&outcome!=='deferred')applied[outcome]++;};
+    state.sentParts??={};
+    const sentParts=state.sentParts;
     let sendingLimit:number|undefined;
     const {ignore:initialIgnore,skipped,rules}=await collect(files,state,limit,full,async batch=>{
       sendingLimit??=Math.min(mailLimit,(await serverMailLimit(account,sessionId))??mailLimit);
       await sendBatch(key,batch,async wire=>{
         progress('Отправка пакета');
         await sendWorkspacePacket(account,batchSource,wire,sessionId);
-      },sendingLimit);
+      },sendingLimit,{
+        confirmed:({id,layout,part})=>sentParts[id]?.layout===layout&&sentParts[id].parts.includes(part),
+        async confirm(parts){
+          for(const {id,layout,part} of parts){
+            const existing=sentParts[id];
+            const accepted=existing?.layout===layout?existing.parts:[];
+            if(!accepted.includes(part))sentParts[id]={layout,parts:[...accepted,part]};
+          }
+          await save();
+        }
+      });
       sent+=batch.length;
     },save);
     const policy=JSON.stringify([rules,limit]);

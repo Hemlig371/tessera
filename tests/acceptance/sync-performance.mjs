@@ -133,7 +133,7 @@ export async function runSyncPerformance({device,syncStatus,messages,interruptAf
     await measure(run+'/multipart/incomplete',receiver,/Не все части получены: 1/);
     interruptAfter(Infinity);
     const retry=await measure(run+'/multipart/retry',sender,/Почта приняла: 1/);
-    assert.ok(retry.acceptedLetters>=2);
+    assert.equal(retry.acceptedLetters,2);
     await measure(run+'/multipart/receive',receiver,/Обновлено: 1/);
     assert.deepEqual(await readFile(join(receiver.dir,'multipart.bin')),binary);
     await sender.page.context().close();

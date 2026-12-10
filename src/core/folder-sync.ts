@@ -5,6 +5,7 @@ export type Operation = {op:'file'|'remove'|'dir'|'rmdir';id:string;device:strin
 type Known = FileRevision & {dir:boolean;deleted:boolean;origin?:Pick<Operation,'base'|'device'|'supersedes'>};
 export type State = {
   device:string; known:Record<string,Known>; seen:Record<string,boolean>;
+  sentParts?:Record<string,{layout:string;parts:number[]}>;
   outgoing?:Record<string,Operation>; deferredRemovals?:Record<string,Operation>;
 };
 export type Files = {
@@ -118,6 +119,7 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
     await send(batch);
     for(const {event} of batch){
       delete outgoing[event.path];
+      if(state.sentParts)delete state.sentParts[event.id];
       state.known[event.path]=known(event);
       state.seen[event.id]=true;
     }
@@ -147,6 +149,7 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
     }
     const size=bytes.length+encoder.encode(JSON.stringify(event)).length;
     if(batchBytes+size>batchBudget)await flush();
+    if(pending&&pending.id!==event.id&&state.sentParts)delete state.sentParts[pending.id];
     outgoing[path]=event;
     batch.push({event,bytes});
     batchBytes+=size;

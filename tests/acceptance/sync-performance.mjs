@@ -113,7 +113,8 @@ export async function runSyncPerformance({device,syncStatus,messages,interruptAf
     assert.equal(await readFile(join(receiver.dir,'note-999.txt'),'utf8'),text);
     for(let i=1;i<=2;i++){
       const idle=await measure(run+'/idle/'+i,receiver,/Почта приняла: 0 · Обновлено: 0/);
-      assert.equal(idle.calls.read,1000);
+      assert.equal(idle.calls.read??0,0);
+      assert.equal(idle.calls.hashes,Math.ceil(1000/32));
       assert.equal(idle.calls.sync_mail_fetch,1);
       assert.equal(idle.acceptedLetters,0);
     }

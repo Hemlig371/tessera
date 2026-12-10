@@ -9,6 +9,7 @@ export type State = {
 };
 export type Files = {
   list(excluded?:readonly string[],parent?:string):Promise<Entry[]>; read(path:string):Promise<Uint8Array<ArrayBuffer>>;
+  hashes?(paths:readonly string[],limit:number):Promise<(string|null)[]>;
   kind(path:string):Promise<'file'|'dir'|null>;
   write(path:string,data:Uint8Array<ArrayBuffer>,expected:string|null):Promise<void>;
   mkdir(path:string):Promise<void>; remove(path:string,expected:string):Promise<void>; rmdir(path:string):Promise<void>
@@ -62,17 +63,37 @@ export async function scan(files:Files,limit:number){
   const skipped=listing.filter(row=>oversized.has(row.path) && !excluded(row.path)).length;
   return {listing,rules,ignore,present,skipped};
 }
+async function* fileChecks(files:Files,listing:readonly Entry[],limit:number,shouldHash:(row:Entry)=>boolean,signal?:AbortSignal){
+  for(let offset=0;offset<listing.length;offset+=32){
+    signal?.throwIfAborted();
+    const rows=listing.slice(offset,offset+32);
+    const candidates=files.hashes?rows.filter(shouldHash):[];
+    const hashes=candidates.length?await files.hashes!(candidates.map(row=>row.path),limit):[];
+    if(hashes.length!==candidates.length||hashes.some(hash=>hash!==null&&!/^[0-9a-f]{64}$/.test(hash)))throw Error('workspaceUnavailable');
+    const results=new Map(candidates.map((row,index)=>[row,hashes[index]!]));
+    for(const row of rows){
+      signal?.throwIfAborted();
+      yield {row,hash:results.get(row)};
+    }
+  }
+}
+
 export async function hasLocalChanges(files:Files,state:Pick<State,'known'|'outgoing'>,limit:number,signal?:AbortSignal){
   const {listing,ignore,present}=await scan(files,limit);
   for(const [path,revision] of Object.entries(state.known)){
     if(!revision.deleted&&!ignore(path)&&!present.has(path))return true;
   }
-  for(const row of listing){
-    signal?.throwIfAborted();
+  const shouldHash=(row:Entry)=>!row.dir&&!ignore(row.path)&&safePath(row.path)&&
+    !!state.known[row.path]&&!state.known[row.path]!.deleted&&!state.known[row.path]!.dir&&!state.outgoing?.[row.path];
+  for await(const {row,hash} of fileChecks(files,listing,limit,shouldHash,signal)){
     if(ignore(row.path)||!safePath(row.path))continue;
     const revision=state.known[row.path];
     if(!revision||revision.deleted||revision.dir!==row.dir||state.outgoing?.[row.path])return true;
-    if(row.dir)continue;
+    if(row.dir||hash===null)continue;
+    if(hash!==undefined){
+      if(hash!==revision.hash)return true;
+      continue;
+    }
     const bytes=await files.read(row.path);
     if(bytes.length<=limit&&await digest(bytes)!==revision.hash)return true;
   }
@@ -132,9 +153,13 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
     if(!prev.deleted && !ignore(path) && !present.has(path))
       await publish(path,prev.dir?'rmdir':'remove','',Date.now(),new Uint8Array());
   }
-  for(const row of listing) {
+  const shouldHash=(row:Entry)=>!full&&!row.dir&&!ignore(row.path)&&safePath(row.path)&&
+    !!state.known[row.path]&&!state.known[row.path]!.deleted&&!state.known[row.path]!.dir&&!outgoing[row.path];
+  for await(const {row,hash} of fileChecks(files,listing,limit,shouldHash)){
     if(ignore(row.path))continue;
     if(!safePath(row.path)||(!row.dir && row.size>limit)){skipped++;continue;}
+    if(hash===null){skipped++;continue;}
+    if(hash!==undefined&&hash===state.known[row.path]?.hash)continue;
     const bytes=row.dir?new Uint8Array():await files.read(row.path);
     if(bytes.length>limit){skipped++;continue;}
     await publish(row.path,row.dir?'dir':'file',row.dir?'':await digest(bytes),row.time,bytes);

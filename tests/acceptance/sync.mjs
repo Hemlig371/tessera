@@ -2,7 +2,7 @@
 // Adapters replace OS dialogs, keychains and mail delivery.
 import {tlsMail} from './tls-mail.mjs';
 import {chromium} from 'playwright';
-import {mkdtemp,mkdir,writeFile,readFile,readdir,stat,rm,unlink,rmdir} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,readdir,stat,rm,unlink,rmdir,utimes} from 'node:fs/promises';
 import {createHash,randomBytes} from 'node:crypto';
 import {join,dirname} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -103,6 +103,16 @@ async function device(name,oneShot){
       }
       await walk(arg.path?arg.path+'/':'');
       return rows;
+    }
+    case 'hashes': {
+      const {paths,limit}=JSON.parse(arg.data);
+      const hashes=[];
+      for(const path of paths){
+        const bytes=await readFile(join(dir,path));
+        if(metrics)metrics.hashBytes=(metrics.hashBytes??0)+bytes.length;
+        hashes.push(bytes.length>limit?null:createHash('sha256').update(bytes).digest('hex'));
+      }
+      return hashes;
     }
     case 'read': {
       const data=await readFile(path);
@@ -476,6 +486,21 @@ async function runRegression(){
     assert.equal(receiver.fetches[0],baseline.uid);
     assert.equal(await readFile(join(receiver.dir,'after.txt'),'utf8'),'after');
     assert.doesNotMatch(await sync(receiver),/Повреждённых писем пропущено/);
+  }
+  if(!tls){
+    const sameMetadata=await device('content-hash');
+    await sameMetadata.page.getByRole('button',{name:'Создать ключ'}).click();
+    const path=join(sameMetadata.dir,'same.txt');
+    const fixedTimestamp=new Date('2025-01-01T00:00:00Z');
+    await writeFile(path,'aaa');
+    await utimes(path,fixedTimestamp,fixedTimestamp);
+    assert.match(await sync(sameMetadata),/Почта приняла: 1/);
+    await writeFile(path,'bbb');
+    await utimes(path,fixedTimestamp,fixedTimestamp);
+    assert.match(await sync(sameMetadata),/Почта приняла: 1/);
+    const snapshot=await journalSnapshot(sameMetadata.page);
+    assert.equal(snapshot.snapshot.known['same.txt'].hash,createHash('sha256').update('bbb').digest('hex'));
+    await sameMetadata.page.context().close();
   }
   if(!tls)await journalRecovery();
   console.log('UI sync regression scenarios passed.');

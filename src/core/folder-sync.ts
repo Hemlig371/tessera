@@ -83,13 +83,17 @@ export async function hasLocalChanges(files:Files,state:Pick<State,'known'|'outg
   for(const [path,revision] of Object.entries(state.known)){
     if(!revision.deleted&&!ignore(path)&&!present.has(path))return true;
   }
-  const shouldHash=(row:Entry)=>!row.dir&&!ignore(row.path)&&safePath(row.path)&&
-    !!state.known[row.path]&&!state.known[row.path]!.deleted&&!state.known[row.path]!.dir&&!state.outgoing?.[row.path];
-  for await(const {row,hash} of fileChecks(files,listing,limit,shouldHash,signal)){
+  const candidates:Entry[]=[];
+  for(const row of listing){
+    signal?.throwIfAborted();
     if(ignore(row.path)||!safePath(row.path))continue;
     const revision=state.known[row.path];
     if(!revision||revision.deleted||revision.dir!==row.dir||state.outgoing?.[row.path])return true;
-    if(row.dir||hash===null)continue;
+    if(!row.dir)candidates.push(row);
+  }
+  for await(const {row,hash} of fileChecks(files,candidates,limit,()=>true,signal)){
+    const revision=state.known[row.path]!;
+    if(hash===null)continue;
     if(hash!==undefined){
       if(hash!==revision.hash)return true;
       continue;
@@ -149,10 +153,11 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
     if(batchBytes>=batchBudget)await flush();
   }
   // Remove absent descendants before publishing a file that replaces their directory.
-  for(const [path,prev] of Object.entries(state.known).sort(([a],[b])=>b.length-a.length)){
-    if(!prev.deleted && !ignore(path) && !present.has(path))
-      await publish(path,prev.dir?'rmdir':'remove','',Date.now(),new Uint8Array());
-  }
+  const removed=Object.entries(state.known)
+    .filter(([path,prev])=>!prev.deleted&&!present.has(path)&&!ignore(path))
+    .sort(([a],[b])=>b.length-a.length);
+  for(const [path,prev] of removed)
+    await publish(path,prev.dir?'rmdir':'remove','',Date.now(),new Uint8Array());
   const shouldHash=(row:Entry)=>!full&&!row.dir&&!ignore(row.path)&&safePath(row.path)&&
     !!state.known[row.path]&&!state.known[row.path]!.deleted&&!state.known[row.path]!.dir&&!outgoing[row.path];
   for await(const {row,hash} of fileChecks(files,listing,limit,shouldHash)){

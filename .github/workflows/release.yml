@@ -29,8 +29,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       ACCEPTANCE_RUN: ${{ inputs.run || github.event.workflow_run.id }}
-      RELEASE_VERSION: '1.1.3'
-      VERSION: ${{ inputs.version || '1.1.3' }}
+      RELEASE_VERSION: '1.2.0'
+      VERSION: ${{ inputs.version || '1.2.0' }}
     steps:
       - name: Verify the green acceptance run
         id: acceptance
@@ -76,8 +76,9 @@ jobs:
           NOTES
           if [[ "$VERSION" == "$RELEASE_VERSION" ]]; then
             cat >> notes.md <<'NOTES'
-          - Синхронизация из шторки Android пропускает касания к открытому приложению во время обмена.
-          - Повреждённые письма пропускаются с предупреждением. Если загрузку прервала сеть, следующий запуск продолжит с сохранённой позиции.
+          - Ускорены проверка рабочей папки, упаковка и сжатие пакетов.
+          - Переиспользуются соединения SMTP и IMAP; подтверждённые части не отправляются повторно после частичного сбоя.
+          - Оптимизированы журнал синхронизации и хранение незавершённых передач. Сохранено чтение прежних форматов писем.
 
           NOTES
           fi

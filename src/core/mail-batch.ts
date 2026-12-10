@@ -1,5 +1,5 @@
 import {b64,un64,type Packet,type Transfer} from './folder-sync';
-import {currentMailFormat,packetLimit,sealPacket} from './mail-packet';
+import {currentMailFormat,packetLimit,preparePacket,encryptPacket,wireOverhead} from './mail-packet';
 
 export const partSizes={2:240*1024,3:1536*1024,4:2560*1024,5:2560*1024};
 const batchPartSize=partSizes[currentMailFormat];
@@ -14,27 +14,39 @@ export function mailSize(wireBytes:number){
 
 export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
   send:(wire:Uint8Array<ArrayBuffer>)=>Promise<void>,limit=mailSizeLimit){
+  // Find the exact body budget after MIME wrapping and the fixed encrypted envelope.
+  let low=0,high=packetLimit+1;
+  while(low+1<high){
+    const mid=Math.floor((low+high)/2);
+    if(mailSize(mid+wireOverhead)<=limit)low=mid;
+    else high=mid;
+  }
+  const maxBody=mailSize(low+wireOverhead)<=limit?low:-1;
   async function pack(packets:readonly Packet[]){
     const data=encoder.encode(JSON.stringify({packets}));
-    if(data.length>packetLimit)return;
-    const wire=await sealPacket(key,data);
-    if(mailSize(wire.length)<=limit)return wire;
+    if(data.length<=packetLimit)return preparePacket(data,maxBody);
   }
   async function sendGrouped(packets:readonly Packet[]){
     let start=0;
     while(start<packets.length){
       const all=await pack(packets.slice(start));
-      if(all){await send(all);return;}
-      const first=await pack(packets.slice(start,start+1));
-      if(!first)throw Error('packetTooLarge');
-      let wire=first,fit=start+1,oversized=packets.length;
+      if(all){await send(await encryptPacket(key,all));return;}
+      if(start+1===packets.length)throw Error('packetTooLarge');
+      const first=packets[start]!;
+      const firstData=encoder.encode(JSON.stringify({packets:[first]}));
+      if(firstData.length>packetLimit)throw Error('packetTooLarge');
+      let payload=firstData.length<=maxBody?undefined:await preparePacket(firstData,maxBody);
+      if(firstData.length>maxBody&&!payload)throw Error('packetTooLarge');
+      let fit=start+1,oversized=packets.length;
       while(fit+1<oversized){
         const end=fit+Math.floor((oversized-fit)/2);
         const candidate=await pack(packets.slice(start,end));
-        if(candidate){wire=candidate;fit=end;}
+        if(candidate){payload=candidate;fit=end;}
         else oversized=end;
       }
-      await send(wire);
+      payload??=await preparePacket(firstData,maxBody);
+      if(!payload)throw Error('packetTooLarge');
+      await send(await encryptPacket(key,payload));
       start=fit;
     }
   }

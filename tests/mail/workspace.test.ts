@@ -1,4 +1,5 @@
 import {randomBytes} from 'node:crypto';
+import {gzipSync,gunzipSync} from 'node:zlib';
 import {expect,it} from 'vitest';
 import {importWorkspaceKey,openPacket,sealPacket} from '../../src/core/mail-packet';
 import {mailAccount} from '../../src/core/mail-account';
@@ -52,4 +53,31 @@ it('uses the space in the last fragment letter for the next file',async()=>{
   expect(messages.map(letter=>letter.map(({count,part})=>({count,part})))).toEqual([
     [{count:2,part:0}], [{count:2,part:1},{count:1,part:0}],
   ]);
+});
+
+it('keeps the existing encrypted envelope and raw and gzip payloads',async()=>{
+  const key=await importWorkspaceKey(crypto.getRandomValues(new Uint8Array(32)));
+  for(const [bytes,flag] of [[Uint8Array.of(42),0],[new Uint8Array(16384).fill(42),1]] as const){
+    const wire=await sealPacket(key,bytes);
+    const magic=wire.slice(0,8);
+    expect(new TextDecoder().decode(magic)).toBe('TESSERA5');
+    const payload=new Uint8Array(await crypto.subtle.decrypt({
+      name:'AES-GCM',iv:wire.slice(8,20),additionalData:magic,tagLength:128
+    },key,wire.slice(20)));
+    expect(payload[0]).toBe(flag);
+    const restored=flag?gunzipSync(payload.subarray(1)):payload.subarray(1);
+    expect(Uint8Array.from(restored)).toEqual(bytes);
+  }
+});
+
+it.each([2,3,4,5] as const)('opens legacy format %i envelopes',async format=>{
+  const key=await importWorkspaceKey(crypto.getRandomValues(new Uint8Array(32)));
+  const bytes=new TextEncoder().encode('old reader fixture');
+  const magic=new TextEncoder().encode('TESSERA'+format);
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const compressed=gzipSync(bytes);
+  const payload=Uint8Array.of(1,...compressed);
+  const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:magic},key,payload);
+  const wire=Uint8Array.of(...magic,...iv,...new Uint8Array(ciphertext));
+  expect(await openPacket(key,wire,format)).toEqual(bytes);
 });

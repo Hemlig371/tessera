@@ -63,6 +63,46 @@ class SyncMailPlugin : Plugin() {
         }
         override fun close()=socket.close()
     }
+    private class Smtp(val channel:Channel,val hello:String,val startTls:Boolean) : AutoCloseable {
+        var authenticated=false
+        val opened=System.nanoTime()
+        var lastUsed=opened
+        override fun close()=channel.close()
+    }
+    private class Imap(val channel:Channel,val validity:Long,val next:Long) : AutoCloseable {
+        val opened=System.nanoTime()
+        var window:HeaderWindow?=null
+        override fun close()=channel.close()
+    }
+    private data class HeaderWindow(val cursor:Long,val end:Long,val candidates:List<Long>)
+    private data class Session<T:AutoCloseable>(val id:String,val owner:Account,val transport:T)
+    private val smtpLock=Any()
+    private val imapLock=Any()
+    private var smtpSession:Session<Smtp>?=null
+    private var imapSession:Session<Imap>?=null
+    private fun sessionId(call:PluginCall)=call.getString("sessionId")
+        ?.takeIf { it.matches(Regex("[0-9a-f-]{36}")) }
+    @PluginMethod fun close(call:PluginCall) {
+        launch(call) {
+            val id=sessionId(call)
+            synchronized(smtpLock){
+                if(smtpSession?.id==id){smtpSession?.transport?.close();smtpSession=null}
+            }
+            synchronized(imapLock){
+                if(imapSession?.id==id){imapSession?.transport?.close();imapSession=null}
+            }
+            JSObject()
+        }
+    }
+
+    override fun handleOnDestroy(){
+        thread(name="tessera-close-mail"){
+            synchronized(smtpLock){runCatching { smtpSession?.transport?.close() };smtpSession=null}
+            synchronized(imapLock){runCatching { imapSession?.transport?.close() };imapSession=null}
+        }
+        super.handleOnDestroy()
+    }
+
     private fun tcp(account:Account):java.net.Socket {
         val socket=java.net.Socket()
         try {
@@ -110,12 +150,18 @@ class SyncMailPlugin : Plugin() {
     }
     @PluginMethod fun smtpSize(call:PluginCall) {
         launch(call) {
-            val (channel,hello)=smtpConnect(account(call,"smtp"),smtpStartTls(call))
-            channel.use {
-                val bytes=smtpSizeExtension.find(hello)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it>0 }
-                runCatching { it.send("QUIT\r\n") }
-                JSObject().apply { if(bytes!=null)put("bytes",bytes) }
+            val owner=account(call,"smtp")
+            val id=sessionId(call)
+            val startTls=smtpStartTls(call)
+            val (channel,hello)=smtpConnect(owner,startTls)
+            val bytes=smtpSizeExtension.find(hello)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it>0 }
+            synchronized(smtpLock){
+                if(id!=null){
+                    smtpSession?.transport?.close()
+                    smtpSession=Session(id,owner,Smtp(channel,hello,startTls))
+                }else channel.use { runCatching { it.send("QUIT\r\n") } }
             }
+            JSObject().apply { if(bytes!=null)put("bytes",bytes) }
         }
     }
     private fun smtpResponse(channel:Channel,code:Int):String {
@@ -135,6 +181,7 @@ class SyncMailPlugin : Plugin() {
             val failure=when{
                 "4.2.2" in status || "5.2.2" in status -> "mailboxFull"
                 "5.3.4" in status -> "mailSizeRejected"
+                actual==421 -> "mailConnectionFailed"
                 actual==452 || actual==552 -> "mailStorageOrSizeRejected"
                 actual in setOf(530,534,535) -> "smtpAuthenticationFailed"
                 else -> "mailTransportFailed"
@@ -186,7 +233,7 @@ class SyncMailPlugin : Plugin() {
         thread(name="tessera-sync-mail") {
             try { call.resolve(block()) }
             catch (error:Exception) {
-                val known=setOf("mailboxFull","mailSizeRejected","mailStorageOrSizeRejected","smtpAuthenticationFailed","imapFetchFailed")
+                val known=setOf("mailConnectionFailed","mailboxFull","mailSizeRejected","mailStorageOrSizeRejected","smtpAuthenticationFailed","imapFetchFailed")
                 val failure=when(error){
                     is java.net.SocketTimeoutException -> "mailTimeout"
                     is javax.net.ssl.SSLException -> "mailTlsFailed"
@@ -218,34 +265,71 @@ class SyncMailPlugin : Plugin() {
                 "X-Tessera-Id: $id\r\nX-Tessera-Offset: $offset\r\n\r\n"
             val mimeSize=headers.length+payload.length+2*((payload.length+75)/76)
             if(mimeSize>MAX_OUTBOUND_MAIL)throw IllegalStateException("mailSizeRejected")
-            val (channel,hello)=smtpConnect(a,smtpStartTls(call))
-            channel.use { ch ->
-                val size=smtpSizeExtension.find(hello)
-                val maximum=size?.groupValues?.get(1)?.toLongOrNull()
-                if(maximum!=null && maximum>0 && mimeSize.toLong()>maximum)throw IllegalStateException("mailSizeRejected")
-                val authentication=hello.lineSequence().map { it.drop(4) }
-                  .firstOrNull { it.startsWith("AUTH ",true)||it.startsWith("AUTH=",true) }
-                  ?.drop(5)?.uppercase()?.split(' ').orEmpty()
-                if("PLAIN" !in authentication && "LOGIN" in authentication){
-                    ch.send("AUTH LOGIN\r\n");smtpResponse(ch,334)
-                    ch.send(Base64.encodeToString(a.user.toByteArray(Charsets.UTF_8),Base64.NO_WRAP)+"\r\n");smtpResponse(ch,334)
-                    ch.send(Base64.encodeToString(a.password.toByteArray(Charsets.UTF_8),Base64.NO_WRAP)+"\r\n");smtpResponse(ch,235)
-                }else{
-                    ch.send("AUTH PLAIN "+Base64.encodeToString(
-                        ("\u0000"+a.user+"\u0000"+a.password).toByteArray(Charsets.UTF_8),Base64.NO_WRAP)+"\r\n")
-                    smtpResponse(ch,235)
+            synchronized(smtpLock){
+                val id=sessionId(call)
+                val saved=smtpSession
+                smtpSession=null
+                val startTls=smtpStartTls(call)
+                val reused=id!=null && saved?.id==id && saved.owner==a && saved.transport.startTls==startTls &&
+                    System.nanoTime()-saved.transport.lastUsed<30_000_000_000L &&
+                    System.nanoTime()-saved.transport.opened<90_000_000_000L
+                var session=if(reused)requireNotNull(saved).transport
+                else{
+                    saved?.transport?.close()
+                    val (channel,hello)=smtpConnect(a,startTls)
+                    Smtp(channel,hello,startTls)
                 }
-                val declaredSize=if(size!=null)" SIZE=$mimeSize" else ""
-                ch.send("MAIL FROM:<$address>$declaredSize\r\n");smtpResponse(ch,250)
-                ch.send("RCPT TO:<$address>\r\n");smtpResponse(ch,250)
-                ch.send("DATA\r\n");smtpResponse(ch,354)
-                ch.send(headers,flush=false)
-                for(i in payload.indices step 76) ch.send(payload.substring(i,minOf(payload.length,i+76))+"\r\n",flush=false)
-                ch.send(".\r\n");smtpResponse(ch,250)
-                ch.send("QUIT\r\n")
+                try{
+                    try{prepareSmtp(session,a,address,mimeSize)}catch(error:Exception){
+                        val stale=error is java.net.SocketException || error is java.io.EOFException ||
+                            error is java.net.SocketTimeoutException || error.message=="mailConnectionFailed"
+                        if(!reused||!stale)throw error
+                        session.close()
+                        val (channel,hello)=smtpConnect(a,startTls)
+                        session=Smtp(channel,hello,startTls)
+                        prepareSmtp(session,a,address,mimeSize)
+                    }
+                    val ch=session.channel
+                    ch.send(headers,flush=false)
+                    for(i in payload.indices step 76) ch.send(payload.substring(i,minOf(payload.length,i+76))+"\r\n",flush=false)
+                    ch.send(".\r\n");smtpResponse(ch,250)
+                    session.lastUsed=System.nanoTime()
+
+                    if(id!=null)smtpSession=Session(id,a,session)
+                    else{
+                        runCatching { ch.send("QUIT\r\n") }
+                        session.close()
+                    }
+                }catch(error:Exception){session.close();throw error}
             }
             JSObject()
         }
+    }
+    private fun prepareSmtp(session:Smtp,a:Account,address:String,mimeSize:Int){
+        val ch=session.channel
+        val hello=session.hello
+        val size=smtpSizeExtension.find(hello)
+        val maximum=size?.groupValues?.get(1)?.toLongOrNull()
+        if(maximum!=null && maximum>0 && mimeSize.toLong()>maximum)throw IllegalStateException("mailSizeRejected")
+        if(!session.authenticated){
+            val authentication=hello.lineSequence().map { it.drop(4) }
+              .firstOrNull { it.startsWith("AUTH ",true)||it.startsWith("AUTH=",true) }
+              ?.drop(5)?.uppercase()?.split(' ').orEmpty()
+            if("PLAIN" !in authentication && "LOGIN" in authentication){
+                ch.send("AUTH LOGIN\r\n");smtpResponse(ch,334)
+                ch.send(Base64.encodeToString(a.user.toByteArray(Charsets.UTF_8),Base64.NO_WRAP)+"\r\n");smtpResponse(ch,334)
+                ch.send(Base64.encodeToString(a.password.toByteArray(Charsets.UTF_8),Base64.NO_WRAP)+"\r\n");smtpResponse(ch,235)
+            }else{
+                ch.send("AUTH PLAIN "+Base64.encodeToString(
+                    ("\u0000"+a.user+"\u0000"+a.password).toByteArray(Charsets.UTF_8),Base64.NO_WRAP)+"\r\n")
+                smtpResponse(ch,235)
+            }
+            session.authenticated=true
+        }
+        val declaredSize=if(size!=null)" SIZE=$mimeSize" else ""
+        ch.send("MAIL FROM:<$address>$declaredSize\r\n");smtpResponse(ch,250)
+        ch.send("RCPT TO:<$address>\r\n");smtpResponse(ch,250)
+        ch.send("DATA\r\n");smtpResponse(ch,354)
     }
     private fun fetchMessage(uid:Long,head:String,body:String):JSObject? {
         if(header(head,"X-Tessera-Wire")!="2")return null
@@ -266,66 +350,103 @@ class SyncMailPlugin : Plugin() {
             val after=call.data.optLong("afterUid",0)
             val limit=call.getInt("limit") ?: 2
             if(after !in 0L..4_294_967_295L || limit !in 1..16) throw IllegalArgumentException()
-            var validity=0L
-            var uidNext=0L
-            val messages=JSArray()
-            val invalidMessages=JSArray()
-            var lastFetchedUid=after
-            connect(a).use { ch ->
-                if(!ch.line().startsWith("* OK",ignoreCase=true)) throw IllegalStateException()
-                // LOGIN fallback uses the authenticated TLS connection.
-                ch.send("a01 AUTHENTICATE PLAIN\r\n")
-                val challenge=ch.line()
-                if(challenge.startsWith("+")) {
-                    ch.send(Base64.encodeToString(("\u0000"+a.user+"\u0000"+a.password).toByteArray(Charsets.UTF_8),Base64.NO_WRAP)+"\r\n")
-                    var ok=false
-                    for(i in 0 until 64) {
-                        val response=ch.line()
-                        if(response.startsWith("a01 ")) {
-                            ok=response.startsWith("a01 OK",true)
-                            break
-                        }
+            synchronized(imapLock){
+                val id=sessionId(call)
+                val saved=imapSession
+                imapSession=null
+                val reused=id!=null && saved?.id==id && saved.owner==a &&
+                    System.nanoTime()-saved.transport.opened<60_000_000_000L
+                var session=if(reused)requireNotNull(saved).transport else{
+                    saved?.transport?.close()
+                    openImap(a)
+                }
+                try{
+                    val page=try{imapPage(session,after,limit)}catch(error:Exception){
+                        if(!reused)throw error
+                        session.close()
+                        session=openImap(a)
+                        imapPage(session,after,limit)
                     }
-                    if(!ok) throw IllegalStateException("mailRejected")
-                } else if(challenge.startsWith("a01 NO",true) &&
-                    challenge.contains("Unsupported authentication mechanism",true)) {
-                    imap(ch,"a01b","LOGIN "+imapQuote(a.user)+" "+imapQuote(a.password))
-                } else throw IllegalStateException("mailRejected")
-                imap(ch,"a02","SELECT INBOX") { line,_ ->
-                    val match=Regex("UIDVALIDITY (\\d+)",RegexOption.IGNORE_CASE).find(line)
-                    if(match!=null) validity=match.groupValues[1].toLong()
-                    val next=Regex("UIDNEXT (\\d+)",RegexOption.IGNORE_CASE).find(line)
-                    if(next!=null) uidNext=next.groupValues[1].toLong()
-                }
-                if(validity<=0 || uidNext<=0) throw IllegalStateException("mailRejected")
-                val found=sortedSetOf<Long>()
-                val start=after+1
-                val end=minOf(uidNext-1,start+511)
-                if(start<=end)fetchLiterals(ch,"a03","$start:$end","HEADER") { uid,raw ->
-                    if(uid in start..end && header(raw.toString(Charsets.UTF_8),"X-Tessera-Wire")=="2")found.add(uid)
-                }
-                for(uid in found.take(limit)) {
-                    lastFetchedUid=uid
-                    fetchLiterals(ch,"a04",uid.toString(),"") { actual,raw ->
-                        if(actual==uid){
-                            val mime=raw.toString(Charsets.UTF_8)
-                            val separator=Regex("\r?\n\r?\n").find(mime)
-                            val head=separator?.let { mime.substring(0,it.range.first) } ?: mime
-                            val item=separator?.let { fetchMessage(uid,head,mime.substring(it.range.last+1)) }
-                            if(item!=null)messages.put(item)
-                            else invalidMessages.put(JSObject().put("uid",uid).put("source",header(head,"X-Tessera-Source")))
-                        }
+                    if(id!=null)imapSession=Session(id,a,session)
+                    else session.close()
+                    page
+                }catch(error:Exception){session.close();throw error}
+            }
+        }
+    }
+
+    private fun openImap(a:Account):Imap{
+        var validity=0L
+        var uidNext=0L
+        val ch=connect(a)
+        try{
+            if(!ch.line().startsWith("* OK",ignoreCase=true)) throw IllegalStateException()
+            // LOGIN fallback uses the authenticated TLS connection.
+            ch.send("a01 AUTHENTICATE PLAIN\r\n")
+            val challenge=ch.line()
+            if(challenge.startsWith("+")) {
+                ch.send(Base64.encodeToString(("\u0000"+a.user+"\u0000"+a.password).toByteArray(Charsets.UTF_8),Base64.NO_WRAP)+"\r\n")
+                var ok=false
+                for(i in 0 until 64) {
+                    val response=ch.line()
+                    if(response.startsWith("a01 ")) {
+                        ok=response.startsWith("a01 OK",true)
+                        break
                     }
                 }
-                if(found.size<=limit && end>=start) lastFetchedUid=maxOf(lastFetchedUid,end)
-                ch.send("a05 LOGOUT\r\n")
+                if(!ok) throw IllegalStateException("mailRejected")
+            } else if(challenge.startsWith("a01 NO",true) &&
+                challenge.contains("Unsupported authentication mechanism",true)) {
+                imap(ch,"a01b","LOGIN "+imapQuote(a.user)+" "+imapQuote(a.password))
+            } else throw IllegalStateException("mailRejected")
+            imap(ch,"a02","SELECT INBOX") { line,_ ->
+                val match=Regex("UIDVALIDITY (\\d+)",RegexOption.IGNORE_CASE).find(line)
+                if(match!=null) validity=match.groupValues[1].toLong()
+                val next=Regex("UIDNEXT (\\d+)",RegexOption.IGNORE_CASE).find(line)
+                if(next!=null) uidNext=next.groupValues[1].toLong()
             }
-            JSObject().apply {
-                put("uidValidity",validity.toString())
-                put("lastFetchedUid",lastFetchedUid.toString())
-                put("messages",messages)
-                put("invalidMessages",invalidMessages)
+            if(validity<=0 || uidNext<=0) throw IllegalStateException("mailRejected")
+            return Imap(ch,validity,uidNext)
+        }catch(error:Exception){ch.close();throw error}
+    }
+
+    private fun imapPage(session:Imap,after:Long,limit:Int):JSObject{
+        val ch=session.channel
+        val messages=JSArray()
+        val invalidMessages=JSArray()
+        var lastFetchedUid=after
+        val found=sortedSetOf<Long>()
+        val start=after+1
+        val saved=session.window
+        session.window=null
+        val end=if(saved?.cursor==after)saved.end else minOf(session.next-1,start+511)
+        if(saved?.cursor==after)found.addAll(saved.candidates)
+        else if(start<=end)fetchLiterals(ch,"a03","$start:$end","HEADER") { uid,raw ->
+            if(uid in start..end && header(raw.toString(Charsets.UTF_8),"X-Tessera-Wire")=="2")found.add(uid)
+        }
+        for(uids in found.take(limit).chunked(2)) {
+            val bodies=mutableMapOf<Long,ByteArray>()
+            fetchLiterals(ch,"a04",uids.joinToString(","),"") { uid,raw ->
+                if(uid in uids)bodies[uid]=raw
             }
+            for(uid in uids){
+                lastFetchedUid=uid
+                val raw=bodies[uid] ?: continue
+                val mime=raw.toString(Charsets.UTF_8)
+                val separator=Regex("\r?\n\r?\n").find(mime)
+                val head=separator?.let { mime.substring(0,it.range.first) } ?: mime
+                val item=separator?.let { fetchMessage(uid,head,mime.substring(it.range.last+1)) }
+                if(item!=null)messages.put(item)
+                else invalidMessages.put(JSObject().put("uid",uid).put("source",header(head,"X-Tessera-Source")))
+            }
+        }
+        if(found.size<=limit && end>=start) lastFetchedUid=maxOf(lastFetchedUid,end)
+        if(found.size>limit)session.window=HeaderWindow(lastFetchedUid,end,found.drop(limit))
+        return JSObject().apply {
+            put("uidValidity",session.validity.toString())
+            put("lastFetchedUid",lastFetchedUid.toString())
+            put("messages",messages)
+            put("invalidMessages",invalidMessages)
         }
     }
 }

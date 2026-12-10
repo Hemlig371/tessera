@@ -5,7 +5,7 @@ import {currentMailFormat,importWorkspaceKey,InvalidMailPacket,mailFormats,type 
 import {partSizes,packetBytes,sendBatch} from '../core/mail-batch';
 import type {MailAccount} from '../core/mail-account';
 import {files} from './folder-files';
-import {decryptMailItem,fetchWorkspacePage,sendWorkspacePacket,serverMailLimit,type Item,type Page} from './workspace-mail';
+import {closeMailSession,decryptMailItem,fetchWorkspacePage,sendWorkspacePacket,serverMailLimit,type Item,type Page} from './workspace-mail';
 
 const encoder=new TextEncoder();
 const decoder=new TextDecoder();
@@ -89,6 +89,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
   const prefix=await journalKey(folder,account,fingerprint);
   const db=await openStore();
   const mailCache=prefix+':mail-page:';
+  const sessionId=crypto.randomUUID();
   try {
     await clearMailCache(db,mailCache);
     const previous=await readJournal(db,prefix);
@@ -106,10 +107,10 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
     const record=(outcome:Awaited<ReturnType<typeof apply>>)=>{if(outcome&&outcome!=='deferred')applied[outcome]++;};
     let sendingLimit:number|undefined;
     const {ignore:initialIgnore,skipped,rules}=await collect(files,state,limit,full,async batch=>{
-      sendingLimit??=Math.min(mailLimit,(await serverMailLimit(account))??mailLimit);
+      sendingLimit??=Math.min(mailLimit,(await serverMailLimit(account,sessionId))??mailLimit);
       await sendBatch(key,batch,async wire=>{
         progress('Отправка пакета');
-        await sendWorkspacePacket(account,batchSource,wire);
+        await sendWorkspacePacket(account,batchSource,wire,sessionId);
       },sendingLimit);
       sent+=batch.length;
     },save);
@@ -224,7 +225,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
     let cacheAvailable=true;
     for(;;){
       progress('Проверка входящих писем');
-      const page=await fetchWorkspacePage(account,scanned);
+      const page=await fetchWorkspacePage(account,scanned,sessionId);
       if(state.validity!==null&&state.validity!==page.uidValidity){
         scanned=0;cacheStart=0;state.cursor=0;state.validity=page.uidValidity;
         invalid.clear();delete state.invalidMail;
@@ -256,7 +257,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
     while(state.cursor<scanned){
       const cursor=state.cursor;
       const cached=await storeValue<Page|undefined>(db,mailCache+cursor,'get');
-      const page=cached??await fetchWorkspacePage(account,cursor);
+      const page=cached??await fetchWorkspacePage(account,cursor,sessionId);
       // A changed ignore policy can rewind before the cached range.
       const boundary=cursor<cacheStart?cacheStart:scanned;
       if(page.uidValidity!==state.validity)throw Error('mailboxChanged');
@@ -287,6 +288,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       deferred:Object.values(state.deferredRemovals??{}).filter(event=>!ignore(event.path)).length,
       waiting:Object.values(waiting).filter(entry=>!ignore(entry.path)&&entry.size<=limit).length};
   }finally{
+    await closeMailSession(sessionId).catch(()=>undefined);
     try{await checkpointJournal(db,prefix);}finally{
       try{await clearMailCache(db,mailCache);}finally{db.close();}
     }

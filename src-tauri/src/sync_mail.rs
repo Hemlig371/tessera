@@ -1,11 +1,11 @@
 use serde_json::{json,Value};
-use std::{io::{Read,Write},path::PathBuf,process::{Command,Stdio}};
+use std::{io::{Read,Write},path::PathBuf,process::{Command,Stdio},sync::Mutex,time::{Duration,Instant}};
 use tauri::Manager;
 
 const MAX_OUTBOUND_MAIL:usize=20*1024*1024;
 pub(super) const MAX_INBOUND_MAIL:usize=22*1024*1024;
 
-#[derive(Clone)]
+#[derive(Clone,PartialEq,Eq)]
 pub(super) struct Account {
     pub(super) host:String, pub(super) port:u16, pub(super) user:String, pub(super) password:String,
 }
@@ -90,26 +90,64 @@ fn smtp_scheme(args:&Value)->Result<&'static str,String>{
         _=>Err("mailTransportFailed".into()),
     }
 }
+type Tls = native_tls::TlsStream<std::net::TcpStream>;
+static SMTP:Mutex<Option<(String,Account,&'static str,Smtp)>>=Mutex::new(None);
+static IMAP:Mutex<Option<(String,Account,Imap)>>=Mutex::new(None);
+
+fn session_id(args:&Value)->Option<&str>{
+    args.get("sessionId").and_then(Value::as_str).filter(|id|uuid(id))
+}
+
+#[tauri::command]
+pub async fn sync_mail_close(session_id:String)->Result<(),String>{
+    tauri::async_runtime::spawn_blocking(move||{
+        let mut smtp=SMTP.lock().map_err(|_|"mailTransportFailed")?;
+        if smtp.as_ref().is_some_and(|(id,_,_,_)|id==&session_id){smtp.take();}
+        drop(smtp);
+        let mut imap=IMAP.lock().map_err(|_|"mailTransportFailed")?;
+        if imap.as_ref().is_some_and(|(id,_,_)|id==&session_id){imap.take();}
+        Ok::<(),String>(())
+    }).await.map_err(|_|"mailTransportFailed")?
+}
+
 fn smtp_reply(stream:&mut impl Read,expected:&str)->Result<Option<u64>,String>{
-    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(18);
-    let mut size=None;
+    let lines=smtp_lines(stream,expected)?;
+    Ok(size_extension(&lines).flatten())
+}
+fn size_extension(lines:&[String])->Option<Option<u64>>{
+    lines.iter().find_map(|line|{
+        let mut words=line.get(4..)?.split_ascii_whitespace();
+        words.next()?.eq_ignore_ascii_case("SIZE").then(||words.next()?.parse::<u64>().ok().filter(|size|*size>0))
+    })
+}
+fn smtp_io(error:std::io::Error)->String{
+    use std::io::ErrorKind::*;
+    match error.kind(){
+        TimedOut|WouldBlock=>"mailTimeout",
+        UnexpectedEof|ConnectionReset|ConnectionAborted|BrokenPipe|NotConnected=>"mailConnectionFailed",
+        _=>"smtpSendFailed",
+    }.into()
+}
+fn smtp_lines(stream:&mut impl Read,expected:&str)->Result<Vec<String>,String>{
+    let deadline=Instant::now()+Duration::from_secs(18);
+    let mut lines=Vec::new();
     for _ in 0..64{
         let mut line=Vec::new();
         while !line.ends_with(b"\r\n"){
             if line.len()>=4096{return Err("smtpSendFailed".into());}
             if std::time::Instant::now()>=deadline{return Err("mailTimeout".into());}
             let mut byte=[0];
-            stream.read_exact(&mut byte).map_err(|error|
-                if matches!(error.kind(),std::io::ErrorKind::TimedOut|std::io::ErrorKind::WouldBlock){"mailTimeout"}else{"smtpSendFailed"})?;
+            stream.read_exact(&mut byte).map_err(smtp_io)?;
             line.push(byte[0]);
         }
         let line=std::str::from_utf8(&line).map_err(|_|"smtpSendFailed")?;
-        let reply=line.strip_prefix(expected).ok_or("smtpSendFailed")?;
-        let mut words=reply.get(1..).unwrap_or_default().split_ascii_whitespace();
-        if words.next().is_some_and(|word|word.eq_ignore_ascii_case("SIZE")){
-            size=words.next().and_then(|word|word.parse::<u64>().ok()).filter(|size|*size>0);
-        }
-        if !reply.starts_with('-'){return Ok(size);}
+        let reply=line.strip_prefix(expected).ok_or_else(||{
+            let code=line.get(..3).unwrap_or("");
+            if code=="421"{"mailConnectionFailed".into()}else{transport_failure("smtps",None,code.as_bytes()).to_owned()}
+        })?;
+        if reply!="\r\n"&&!matches!(reply.as_bytes().first(),Some(b' '|b'-')){return Err("smtpSendFailed".into());}
+        lines.push(line.trim_end_matches(&['\r','\n'][..]).to_owned());
+        if !reply.starts_with('-'){return Ok(lines);}
     }
     Err("smtpSendFailed".into())
 }
@@ -120,20 +158,92 @@ pub async fn sync_mail_smtp_size(args:Value)->Result<Option<u64>,String>{
 fn smtp_size(args:&Value)->Result<Option<u64>,String>{
     let account=account(args,"smtp")?;
     let scheme=smtp_scheme(args)?;
-    let mut stream=crate::imap_transport::tcp(&account,scheme)?;
-    if scheme=="smtp"{
-        smtp_reply(&mut stream,"220")?;
-        stream.write_all(b"EHLO tessera.local\r\n").map_err(|_|"smtpSendFailed")?;
-        smtp_reply(&mut stream,"250")?;
-        stream.write_all(b"STARTTLS\r\n").map_err(|_|"mailTlsFailed")?;
-        smtp_reply(&mut stream,"220").map_err(|_|"mailTlsFailed")?;
+    let mut connection=Smtp::connect(&account,scheme)?;
+    let limit=connection.size.flatten();
+    if let Some(id)=session_id(args){
+        if connection.supports_auth(){
+            *SMTP.lock().map_err(|_|"mailTransportFailed")?=Some((id.into(),account,scheme,connection));
+        }
+    }else{
+        let _=connection.stream.get_mut().write_all(b"QUIT\r\n");
     }
-    let mut tls=crate::imap_transport::tls(&account,stream)?;
-    if scheme=="smtps"{smtp_reply(&mut tls,"220")?;}
-    tls.write_all(b"EHLO tessera.local\r\n").map_err(|_|"smtpSendFailed")?;
-    let limit=smtp_reply(&mut tls,"250")?;
-    let _=tls.write_all(b"QUIT\r\n");
     Ok(limit)
+}
+
+struct Smtp{
+    stream:std::io::BufReader<Tls>,
+    size:Option<Option<u64>>,
+    plain:bool,
+    login:bool,
+    authenticated:bool,
+    opened:Instant,
+    last_used:Instant,
+}
+impl Smtp{
+    fn connect(account:&Account,scheme:&str)->Result<Self,String>{
+        let mut stream=crate::imap_transport::tcp(account,scheme)?;
+        if scheme=="smtp"{
+            smtp_reply(&mut stream,"220")?;
+            smtp_command(&mut stream,"EHLO tessera.local\r\n","250")?;
+            smtp_command(&mut stream,"STARTTLS\r\n","220").map_err(|_|"mailTlsFailed")?;
+        }
+        let mut stream=std::io::BufReader::new(crate::imap_transport::tls(account,stream)?);
+        if scheme=="smtps"{smtp_reply(&mut stream,"220")?;}
+        stream.get_mut().write_all(b"EHLO tessera.local\r\n").map_err(|_|"smtpSendFailed")?;
+        let hello=smtp_lines(&mut stream,"250")?;
+        let mut plain=false;
+        let mut login=false;
+        for line in &hello{
+            let mut capabilities=line.get(4..).unwrap_or("").split(|c:char|c.is_ascii_whitespace()||c=='=');
+            if capabilities.next().is_some_and(|c|c.eq_ignore_ascii_case("AUTH")){
+                for mechanism in capabilities{
+                    plain|=mechanism.eq_ignore_ascii_case("PLAIN");
+                    login|=mechanism.eq_ignore_ascii_case("LOGIN");
+                }
+            }
+        }
+        Ok(Self{stream,size:size_extension(&hello),plain,login,authenticated:false,opened:Instant::now(),last_used:Instant::now()})
+    }
+    fn supports_auth(&self)->bool{self.plain||self.login}
+    fn command(&mut self,command:&str,response:&str)->Result<(),String>{
+        self.stream.get_mut().write_all(command.as_bytes()).map_err(smtp_io)?;
+        smtp_reply(&mut self.stream,response)?;
+        Ok(())
+    }
+    fn prepare(&mut self,account:&Account,addr:&str,message:&str)->Result<(),String>{
+        use base64::{engine::general_purpose::STANDARD,Engine};
+        if self.size.flatten().is_some_and(|max|message.len() as u64>max){return Err("mailSizeRejected".into());}
+        if !self.authenticated{
+            if self.plain{
+                self.command(&format!("AUTH PLAIN {}\r\n",STANDARD.encode(format!("\0{}\0{}",account.user,account.password))),"235")?;
+            }else{
+                self.command("AUTH LOGIN\r\n","334")?;
+                self.command(&format!("{}\r\n",STANDARD.encode(&account.user)),"334")?;
+                self.command(&format!("{}\r\n",STANDARD.encode(&account.password)),"235")?;
+            }
+            self.authenticated=true;
+        }
+        let size=self.size.map(|_|format!(" SIZE={}",message.len())).unwrap_or_default();
+        self.command(&format!("MAIL FROM:<{addr}>{size}\r\n"),"250")?;
+        self.command(&format!("RCPT TO:<{addr}>\r\n"),"250")?;
+        self.command("DATA\r\n","354")
+    }
+    fn upload(&mut self,message:&str)->Result<(),String>{
+        // MIME is generated locally: no line begins with a dot.
+        let deadline=Instant::now()+Duration::from_secs(90);
+        for block in message.as_bytes().chunks(64*1024){
+            if Instant::now()>=deadline{return Err("mailTimeout".into());}
+            self.stream.get_mut().write_all(block).map_err(smtp_io)?;
+        }
+        self.command(".\r\n","250")?;
+        self.last_used=Instant::now();
+        Ok(())
+    }
+}
+fn smtp_command(stream:&mut (impl Read+Write),command:&str,response:&str)->Result<(),String>{
+    stream.write_all(command.as_bytes()).map_err(|_|"smtpSendFailed")?;
+    smtp_reply(stream,response)?;
+    Ok(())
 }
 fn uuid(s:&str)->bool{
     s.len()==36&&s.bytes().enumerate().all(|(i,c)|if [8,13,18,23].contains(&i){c==b'-'}else{c.is_ascii_hexdigit()})
@@ -171,7 +281,31 @@ fn send(args:&Value,dir:PathBuf)->Result<(),String>{
         let scheme=smtp_scheme(args)?;
         let addr=field(&args,"address",254)?;
         if !address(addr){return Err("mailTransportFailed".into());}
-        let message=mime(&args)?;
+        let message=mime(args)?;
+        if let Some(id)=session_id(args){
+            let mut reusable=SMTP.lock().map_err(|_|"mailTransportFailed")?;
+            let saved=reusable.take();
+            let (mut session,reused)=match saved{
+                Some((token,owner,security,session)) if token==id&&owner==a&&security==scheme&&
+                    session.last_used.elapsed()<Duration::from_secs(30)&&session.opened.elapsed()<Duration::from_secs(90)=>(session,true),
+                _=>(Smtp::connect(&a,scheme)?,false),
+            };
+            // Keep curl's existing authentication support for other mechanisms.
+            if session.supports_auth(){
+                match session.prepare(&a,addr,&message){
+                    Err(error) if reused&&matches!(error.as_str(),"mailConnectionFailed"|"mailTimeout")=>{
+                        session=Smtp::connect(&a,scheme)?;
+                        if !session.supports_auth(){return Err("smtpAuthenticationFailed".into());}
+                        session.prepare(&a,addr,&message)?;
+                    },
+                    result=>result?,
+                }
+                // A failed upload may already have reached the server. Let the journal retry it.
+                session.upload(&message)?;
+                *reusable=Some((id.into(),a,scheme,session));
+                return Ok(());
+            }
+        }
 
         std::fs::create_dir_all(&dir).map_err(|_|"mailTransportFailed")?;
         let name=format!("mail-{}-{}.eml",std::process::id(),
@@ -219,40 +353,83 @@ fn fetch(args:&Value)->Result<Value,String>{
         .ok_or("imapMailboxFailed")?;
     let limit=args.get("limit").and_then(Value::as_u64).filter(|n|(1..=16).contains(n))
         .ok_or("imapMailboxFailed")? as usize;
-    let mut session=crate::imap_transport::open(&a)?;
-    let mailbox=session.examine("INBOX").map_err(|e|crate::imap_transport::failure(e,"imapMailboxFailed"))?;
-    let (validity,next)=match (mailbox.uid_validity,mailbox.uid_next){
-        (Some(validity),Some(next)) if validity>0&&next>0 => (validity,next),
-        _=>{
-            let status=session.status("INBOX","(UIDVALIDITY UIDNEXT)")
-                .map_err(|e|crate::imap_transport::failure(e,"imapMailboxFailed"))?;
-            let validity=status.uid_validity.filter(|value|*value>0).ok_or("imapMailboxFailed")?;
-            let next=status.uid_next.filter(|value|*value>0).ok_or("imapMailboxFailed")?;
-            (validity,next)
-        }
+    let Some(id)=session_id(args) else{return Imap::open(&a)?.page(after,limit);};
+    let mut reusable=IMAP.lock().map_err(|_|"mailTransportFailed")?;
+    let saved=reusable.take().filter(|(token,owner,connection)|token==id&&owner==&a&&
+        connection.opened.elapsed()<Duration::from_secs(60));
+    let (mut connection,reused)=match saved{
+        Some((_,_,connection))=>(connection,true),
+        None=>(Imap::open(&a)?,false),
     };
-    let start=after+1;
-    let end=u64::from(next-1).min(start+511);
-    let mut messages=Vec::new();
-    let mut invalid_messages=Vec::new();
-    let mut last=after;
-    if start<=end{
-        let found=crate::imap_transport::candidate_uids(&mut session,start as u32,end as u32)?;
-        for uid in found.iter().take(limit){
-            last=u64::from(*uid);
-            if let Some(raw)=crate::imap_transport::body(&mut session,*uid)?{
-                let raw=String::from_utf8_lossy(&raw);
-                if let Some(item)=message(last,&raw){
-                    messages.push(item);
-                }else{
-                    let head=raw.split_once("\r\n\r\n").or_else(||raw.split_once("\n\n")).map_or(raw.as_ref(),|(head,_)|head);
-                    invalid_messages.push(json!({"uid":last,"source":header(head,"X-Tessera-Source")}));
+    let result=match connection.page(after,limit){
+        Ok(page)=>page,
+        // Fetch is read-only. Retry from the same cursor after a stale or exhausted connection.
+        Err(_) if reused=>{
+            connection=Imap::open(&a)?;
+            connection.page(after,limit)?
+        },
+        Err(error)=>return Err(error),
+    };
+    *reusable=Some((id.into(),a,connection));
+    Ok(result)
+}
+struct Imap{
+    session:imap::Session<crate::imap_transport::BoundedStream<Tls>>,
+    validity:u32,
+    next:u32,
+    opened:Instant,
+    window:Option<(u64,u64,Vec<u32>)>,
+}
+impl Imap{
+    fn open(a:&Account)->Result<Self,String>{
+        let mut session=crate::imap_transport::open(a)?;
+        let mailbox=session.examine("INBOX").map_err(|e|crate::imap_transport::failure(e,"imapMailboxFailed"))?;
+        let (validity,next)=match (mailbox.uid_validity,mailbox.uid_next){
+            (Some(validity),Some(next)) if validity>0&&next>0 => (validity,next),
+            _=>{
+                let status=session.status("INBOX","(UIDVALIDITY UIDNEXT)")
+                    .map_err(|e|crate::imap_transport::failure(e,"imapMailboxFailed"))?;
+                let validity=status.uid_validity.filter(|value|*value>0).ok_or("imapMailboxFailed")?;
+                let next=status.uid_next.filter(|value|*value>0).ok_or("imapMailboxFailed")?;
+                (validity,next)
+            }
+        };
+        Ok(Self{session,validity,next,opened:Instant::now(),window:None})
+    }
+    fn page(&mut self,after:u64,limit:usize)->Result<Value,String>{
+        let start=after+1;
+        let mut end=u64::from(self.next-1).min(start+511);
+        let mut messages=Vec::new();
+        let mut invalid_messages=Vec::new();
+        let mut last=after;
+        if start<=end{
+            let found=match self.window.take(){
+                Some((cursor,previous_end,uids)) if cursor==after=>{
+                    end=previous_end;
+                    uids
+                },
+                _=>crate::imap_transport::candidate_uids(&mut self.session,start as u32,end as u32)?,
+            };
+            for uids in found[..found.len().min(limit)].chunks(2){
+                let bodies=crate::imap_transport::bodies(&mut self.session,uids)?;
+                for (&uid,raw) in uids.iter().zip(bodies){
+                    last=u64::from(uid);
+                    if let Some(raw)=raw{
+                        let raw=String::from_utf8_lossy(&raw);
+                        if let Some(item)=message(last,&raw){
+                            messages.push(item);
+                        }else{
+                            let head=raw.split_once("\r\n\r\n").or_else(||raw.split_once("\n\n")).map_or(raw.as_ref(),|(head,_)|head);
+                            invalid_messages.push(json!({"uid":last,"source":header(head,"X-Tessera-Source")}));
+                        }
+                    }
                 }
             }
+            if found.len()<=limit{last=end;}
+            else{self.window=Some((last,end,found.into_iter().skip(limit).collect()));}
         }
-        if found.len()<=limit{last=end;}
+        Ok(json!({"uidValidity":self.validity.to_string(),"lastFetchedUid":last.to_string(),"messages":messages,"invalidMessages":invalid_messages}))
     }
-    Ok(json!({"uidValidity":validity.to_string(),"lastFetchedUid":last.to_string(),"messages":messages,"invalidMessages":invalid_messages}))
 }
 #[cfg(test)]
 mod tests{
@@ -273,6 +450,33 @@ mod tests{
             std::thread::sleep(std::time::Duration::from_millis(400));
         }
         panic!("Sent message missing in INBOX");
+    }
+    #[test]
+    #[ignore = "launch the isolated TLS mail server first"]
+    fn native_mail_session_roundtrip(){
+        let dir=tempfile::tempdir().unwrap();
+        let mut args=json!({"smtpHost":"localhost","smtpPort":3465,"imapHost":"localhost","imapPort":3993,
+          "user":"sync","password":"ci-password","address":"sync@localhost","kind":"packet",
+          "source":"12345678-1234-4123-8123-123456789abc","id":"87654321-4321-4433-8433-123456789abc",
+          "offset":-1,"payload":"c2Vzc2lvbi1maXh0dXJl","afterUid":0,"limit":2,
+          "sessionId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"});
+        smtp_size(&args).unwrap();
+        send(&args,dir.path().to_owned()).unwrap();
+        let smtp_opened=SMTP.lock().unwrap().as_ref().unwrap().3.opened;
+        for suffix in ["abc","abd","abe"]{
+            args["id"]=json!(format!("87654321-4321-4433-8433-123456789{suffix}"));
+            send(&args,dir.path().to_owned()).unwrap();
+        }
+        assert_eq!(SMTP.lock().unwrap().as_ref().unwrap().3.opened,smtp_opened);
+        let page=fetch(&args).unwrap();
+        let opened=IMAP.lock().unwrap().as_ref().unwrap().2.opened;
+        assert_eq!(page["messages"].as_array().unwrap().len(),2);
+        args["afterUid"]=json!(page["lastFetchedUid"].as_str().unwrap().parse::<u64>().unwrap());
+        let next=fetch(&args).unwrap();
+        assert_eq!(next["messages"].as_array().unwrap().len(),2);
+        assert_eq!(IMAP.lock().unwrap().as_ref().unwrap().2.opened,opened);
+        SMTP.lock().unwrap().take();
+        IMAP.lock().unwrap().take();
     }
     #[test]
     fn smtp_size_is_read_from_multiline_ehlo(){

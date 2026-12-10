@@ -225,19 +225,19 @@ pub(super) fn candidate_uids<T: Read + Write>(session: &mut Session<T>, start: u
     Ok(found)
 }
 
-pub(super) fn body<T: Read + Write>(session: &mut Session<T>, uid: u32) -> Result<Option<Vec<u8>>, &'static str> {
-    let replies = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")
-        .map_err(|error| failure(error, "imapFetchFailed"))?;
-    let mut matching = replies.iter().filter(|reply| reply.uid == Some(uid)).peekable();
-    if matching.peek().is_none() {
-        // A UID can vanish after header enumeration if another client moves or deletes its message.
-        return Ok(None);
-    }
-    let body = matching.find_map(|reply| reply.body()).ok_or("imapFetchFailed")?;
-    if body.len() > super::sync_mail::MAX_INBOUND_MAIL {
-        return Err("imapFetchFailed");
-    }
-    Ok(Some(body.to_vec()))
+pub(super) fn bodies<T: Read + Write>(session:&mut Session<T>,uids:&[u32])->Result<Vec<Option<Vec<u8>>>,&'static str>{
+    let set=uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let replies=session.uid_fetch(set,"(UID BODY.PEEK[])").map_err(|error|failure(error,"imapFetchFailed"))?;
+    uids.iter().map(|uid|{
+        let mut matching=replies.iter().filter(|reply|reply.uid==Some(*uid)).peekable();
+        if matching.peek().is_none(){
+            // A UID can vanish between header enumeration and body fetch.
+            return Ok(None);
+        }
+        let body=matching.find_map(|reply|reply.body()).ok_or("imapFetchFailed")?;
+        if body.len()>super::sync_mail::MAX_INBOUND_MAIL{return Err("imapFetchFailed");}
+        Ok(Some(body.to_vec()))
+    }).collect()
 }
 
 #[cfg(test)]
@@ -286,7 +286,7 @@ mod tests {
         let written = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let stream = Scripted { input: io::Cursor::new(transcript.to_vec()), written: written.clone() };
         let mut session = Client::new(stream).login("fixture", "isolated").unwrap();
-        assert_eq!(body(&mut session, 7), Ok(Some(b"data".to_vec())));
-        assert!(String::from_utf8_lossy(&written.borrow()).contains("UID FETCH 7 (UID BODY.PEEK[])\r\n"));
+        assert_eq!(bodies(&mut session, &[7, 8]), Ok(vec![Some(b"data".to_vec()),None]));
+        assert!(String::from_utf8_lossy(&written.borrow()).contains("UID FETCH 7,8 (UID BODY.PEEK[])\r\n"));
     }
 }

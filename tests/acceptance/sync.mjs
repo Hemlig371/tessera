@@ -58,6 +58,7 @@ async function device(name,oneShot){
     if(cmd==='workspace_choose')return dir;
     if(cmd==='sync_secret_load')return secrets.get(arg.name)||null;
     if(cmd==='sync_secret_store'){secrets.set(arg.name,arg.value);return;}
+    if(cmd==='sync_mail_close')return;
     if(cmd==='sync_mail_smtp_size'){
       const {smtpHost,smtpPort,smtpSecurity,user}=arg.args;
       smtpProfiles.push({smtpHost,smtpPort,smtpSecurity,user});

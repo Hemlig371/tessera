@@ -111,7 +111,7 @@ pub async fn sync_mail_close(session_id:String)->Result<(),String>{
 }
 
 fn smtp_reply(stream:&mut impl Read,expected:&str)->Result<Option<u64>,String>{
-    let lines=smtp_lines(stream,expected)?;
+    let lines=smtp_lines(stream,&[expected])?;
     Ok(size_extension(&lines).flatten())
 }
 fn size_extension(lines:&[String])->Option<Option<u64>>{
@@ -128,9 +128,10 @@ fn smtp_io(error:std::io::Error)->String{
         _=>"smtpSendFailed",
     }.into()
 }
-fn smtp_lines(stream:&mut impl Read,expected:&str)->Result<Vec<String>,String>{
+fn smtp_lines(stream:&mut impl Read,expected:&[&str])->Result<Vec<String>,String>{
     let deadline=Instant::now()+Duration::from_secs(18);
     let mut lines=Vec::new();
+    let mut status=None;
     for _ in 0..64{
         let mut line=Vec::new();
         while !line.ends_with(b"\r\n"){
@@ -141,10 +142,13 @@ fn smtp_lines(stream:&mut impl Read,expected:&str)->Result<Vec<String>,String>{
             line.push(byte[0]);
         }
         let line=std::str::from_utf8(&line).map_err(|_|"smtpSendFailed")?;
-        let reply=line.strip_prefix(expected).ok_or_else(||{
-            let code=line.get(..3).unwrap_or("");
-            if code=="421"{"mailConnectionFailed".into()}else{transport_failure("smtps",None,code.as_bytes()).to_owned()}
-        })?;
+        let code=line.get(..3).ok_or("smtpSendFailed")?;
+        if !expected.contains(&code){
+            return Err(if code=="421"{"mailConnectionFailed"}else{transport_failure("smtps",None,code.as_bytes())}.into());
+        }
+        let code=code.as_bytes();
+        if *status.get_or_insert([code[0],code[1],code[2]])!=code{return Err("smtpSendFailed".into());}
+        let reply=&line[3..];
         if reply!="\r\n"&&!matches!(reply.as_bytes().first(),Some(b' '|b'-')){return Err("smtpSendFailed".into());}
         lines.push(line.trim_end_matches(&['\r','\n'][..]).to_owned());
         if !reply.starts_with('-'){return Ok(lines);}
@@ -170,11 +174,29 @@ fn smtp_size(args:&Value)->Result<Option<u64>,String>{
     Ok(limit)
 }
 
+// Keep libcurl's SASL selection when the server offers other mechanisms.
+fn native_auth(hello:&[String])->Option<bool>{
+    let mut plain=false;
+    let mut login=false;
+    for line in hello{
+        let mut words=line.get(4..).unwrap_or("").split(|c:char|c.is_ascii_whitespace()||c=='=').filter(|word|!word.is_empty());
+        if words.next().is_some_and(|word|word.eq_ignore_ascii_case("AUTH")){
+            for mechanism in words{
+                if mechanism.eq_ignore_ascii_case("PLAIN"){plain=true;}
+                else if mechanism.eq_ignore_ascii_case("LOGIN"){login=true;}
+                // libcurl only enables these with an OAuth bearer token. This
+                // account configuration supplies a username and password.
+                else if !mechanism.eq_ignore_ascii_case("XOAUTH2")&&!mechanism.eq_ignore_ascii_case("OAUTHBEARER"){return None;}
+            }
+        }
+    }
+    (plain||login).then_some(plain)
+}
+
 struct Smtp{
     stream:std::io::BufReader<Tls>,
     size:Option<Option<u64>>,
-    plain:bool,
-    login:bool,
+    auth_plain:Option<bool>,
     authenticated:bool,
     opened:Instant,
     last_used:Instant,
@@ -190,31 +212,23 @@ impl Smtp{
         let mut stream=std::io::BufReader::new(crate::imap_transport::tls(account,stream)?);
         if scheme=="smtps"{smtp_reply(&mut stream,"220")?;}
         stream.get_mut().write_all(b"EHLO tessera.local\r\n").map_err(|_|"smtpSendFailed")?;
-        let hello=smtp_lines(&mut stream,"250")?;
-        let mut plain=false;
-        let mut login=false;
-        for line in &hello{
-            let mut capabilities=line.get(4..).unwrap_or("").split(|c:char|c.is_ascii_whitespace()||c=='=');
-            if capabilities.next().is_some_and(|c|c.eq_ignore_ascii_case("AUTH")){
-                for mechanism in capabilities{
-                    plain|=mechanism.eq_ignore_ascii_case("PLAIN");
-                    login|=mechanism.eq_ignore_ascii_case("LOGIN");
-                }
-            }
-        }
-        Ok(Self{stream,size:size_extension(&hello),plain,login,authenticated:false,opened:Instant::now(),last_used:Instant::now()})
+        let hello=smtp_lines(&mut stream,&["250"])?;
+        Ok(Self{stream,size:size_extension(&hello),auth_plain:native_auth(&hello),authenticated:false,opened:Instant::now(),last_used:Instant::now()})
     }
-    fn supports_auth(&self)->bool{self.plain||self.login}
+    fn supports_auth(&self)->bool{self.auth_plain.is_some()}
     fn command(&mut self,command:&str,response:&str)->Result<(),String>{
+        self.command_with_responses(command,&[response])
+    }
+    fn command_with_responses(&mut self,command:&str,responses:&[&str])->Result<(),String>{
         self.stream.get_mut().write_all(command.as_bytes()).map_err(smtp_io)?;
-        smtp_reply(&mut self.stream,response)?;
+        smtp_lines(&mut self.stream,responses)?;
         Ok(())
     }
     fn prepare(&mut self,account:&Account,addr:&str,message:&str)->Result<(),String>{
         use base64::{engine::general_purpose::STANDARD,Engine};
         if self.size.flatten().is_some_and(|max|message.len() as u64>max){return Err("mailSizeRejected".into());}
         if !self.authenticated{
-            if self.plain{
+            if self.auth_plain.ok_or("smtpAuthenticationFailed")?{
                 self.command(&format!("AUTH PLAIN {}\r\n",STANDARD.encode(format!("\0{}\0{}",account.user,account.password))),"235")?;
             }else{
                 self.command("AUTH LOGIN\r\n","334")?;
@@ -225,7 +239,7 @@ impl Smtp{
         }
         let size=self.size.map(|_|format!(" SIZE={}",message.len())).unwrap_or_default();
         self.command(&format!("MAIL FROM:<{addr}>{size}\r\n"),"250")?;
-        self.command(&format!("RCPT TO:<{addr}>\r\n"),"250")?;
+        self.command_with_responses(&format!("RCPT TO:<{addr}>\r\n"),&["250","251","252"])?;
         self.command("DATA\r\n","354")
     }
     fn upload(&mut self,message:&str)->Result<(),String>{
@@ -292,18 +306,25 @@ fn send(args:&Value,dir:PathBuf)->Result<(),String>{
             };
             // Keep curl's existing authentication support for other mechanisms.
             if session.supports_auth(){
-                match session.prepare(&a,addr,&message){
+                let prepared=match session.prepare(&a,addr,&message){
                     Err(error) if reused&&matches!(error.as_str(),"mailConnectionFailed"|"mailTimeout")=>{
                         session=Smtp::connect(&a,scheme)?;
-                        if !session.supports_auth(){return Err("smtpAuthenticationFailed".into());}
-                        session.prepare(&a,addr,&message)?;
+                        session.prepare(&a,addr,&message)
                     },
-                    result=>result?,
+                    result=>result,
+                };
+                match prepared{
+                    Ok(())=>{
+                        // A failed upload may already have reached the server. Let the journal retry it.
+                        session.upload(&message)?;
+                        *reusable=Some((id.into(),a,scheme,session));
+                        return Ok(());
+                    },
+                    // No body was written. Preserve libcurl negotiation for
+                    // servers that require a different AUTH or envelope exchange.
+                    Err(error) if matches!(error.as_str(),"smtpAuthenticationFailed"|"smtpSendFailed")=>{},
+                    Err(error)=>return Err(error),
                 }
-                // A failed upload may already have reached the server. Let the journal retry it.
-                session.upload(&message)?;
-                *reusable=Some((id.into(),a,scheme,session));
-                return Ok(());
             }
         }
 
@@ -486,6 +507,18 @@ mod tests{
         assert_eq!(smtp_reply(&mut reply,"250"),Ok(None));
         let mut reply=&b"454 TLS unavailable\r\n"[..];
         assert!(smtp_reply(&mut reply,"220").is_err());
+    }
+    #[test]
+    fn native_smtp_preserves_auth_selection_and_final_confirmation(){
+        assert_eq!(native_auth(&["250-AUTH=LOGIN PLAIN".into()]),Some(true));
+        assert_eq!(native_auth(&["250 AUTH LOGIN".into()]),Some(false));
+        assert_eq!(native_auth(&["250 AUTH PLAIN CRAM-MD5".into()]),None);
+        assert_eq!(native_auth(&["250 AUTH PLAIN LOGIN XOAUTH2".into()]),Some(true));
+        assert!(smtp_lines(&mut &b"251 User not local; will forward\r\n"[..],&["250","251","252"]).is_ok());
+        assert!(smtp_lines(&mut &b"252 Accepted\r\n"[..],&["250","251","252"]).is_ok());
+        assert!(smtp_lines(&mut &b"250-first\r\n251 second\r\n"[..],&["250","251","252"]).is_err());
+        assert!(smtp_reply(&mut &b"251 No final confirmation\r\n"[..],"250").is_err());
+        assert_eq!(smtp_reply(&mut &b"552 Not accepted\r\n"[..],"250"),Err("mailStorageOrSizeRejected".into()));
     }
     #[test]fn bounded_uid_and_plaintext_rejection(){
         assert_eq!(transport_failure("smtps",Some(55),b"452"),"mailStorageOrSizeRejected");

@@ -87,6 +87,10 @@ function decodedCache(){
     used-=entry.size;
     entries.delete(item.uid);
   }
+  function canKeepBodies(item:Item,decoded:DecodedMail){
+    const bodyBytes=decoded.packets.reduce((size,packet)=>size+Math.floor(packet.body.length*3/4),0);
+    return !entries.has(item.uid)&&2*(decoded.rawSize+item.payload.length)+bodyBytes<=limit-used;
+  }
   function put(item:Item,format:MailFormat,decoded:DecodedMail){
     let size=2*(decoded.rawSize+item.payload.length);
     for(const bytes of decoded.bytes.values())size+=bytes.byteLength;
@@ -94,7 +98,7 @@ function decodedCache(){
     entries.set(item.uid,{item,format,decoded,size});
     used+=size;
   }
-  return {get,forget,put,clear(){entries.clear();used=0;}};
+  return {get,forget,put,canKeepBodies,clear(){entries.clear();used=0;}};
 }
 function isInvalidMailPacket(error:unknown){
   return error instanceof InvalidMailPacket||error instanceof SyntaxError||
@@ -173,10 +177,11 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
           const existing=cached?decoded.get(item,format):undefined;
           parsed=existing??await readMessage(item,key,format);
           if(!cached){
+            const keepBodies=decoded.canKeepBodies(item,parsed);
             for(const packet of parsed.packets){
               const bytes=packetBytes(packet,packet.partSize??partSizes[format]);
               if(packet.count===1&&packet.event.op==='file'&&await digest(bytes)!==packet.event.hash)throw Error('invalidFile');
-              parsed.bytes.set(packet,bytes);
+              if(keepBodies)parsed.bytes.set(packet,bytes);
             }
             decoded.put(item,format,parsed);
           }

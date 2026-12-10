@@ -90,7 +90,7 @@ it('stops feeding gzip once the MIME body budget is exceeded',async()=>{
     const writer=stream.writable.getWriter();
     return {
       readable:stream.readable,
-      writable:new WritableStream<Uint8Array>({
+      writable:new WritableStream<Uint8Array<ArrayBuffer>>({
         write(chunk){inputBytes+=chunk.length;return writer.write(chunk);},
         close(){return writer.close();},
         abort(reason){return writer.abort(reason);}

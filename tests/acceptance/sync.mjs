@@ -8,6 +8,9 @@ import {join,dirname} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createServer} from 'node:http';
 import assert from 'node:assert/strict';
+import {installCounters,runSyncPerformance} from './sync-performance.mjs';
+
+const performanceMode=process.argv.includes('--performance');
 
 const temp=await mkdtemp(join(tmpdir(),'tessera-sync-'));
 const server=createServer(async(req,res)=>{
@@ -20,7 +23,7 @@ const server=createServer(async(req,res)=>{
 });
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||undefined,args:['--no-sandbox']});
-const tls=process.env.TESSERA_TEST_CA?tlsMail(temp,process.env.TESSERA_TEST_CA):null;
+const tls=!performanceMode&&process.env.TESSERA_TEST_CA?tlsMail(temp,process.env.TESSERA_TEST_CA):null;
 const messages=[];
 let cutoff=Infinity;
 let sendFailure;
@@ -34,12 +37,22 @@ async function device(name,oneShot){
   const reports=[];
   const fetches=[];
   const smtpProfiles=[];
+  let metrics;
+  let started;
   if(oneShot){
     secrets.set('mail-credentials',JSON.stringify({address:'test@mail.ru',password:'local-test-only'}));
     secrets.set('group-key',oneShot);
     await writeFile(join(dir,'one-shot.txt'),'one shot');
   }
   await page.exposeFunction('nativeInvoke',async(cmd,arg)=>{
+    if(metrics){
+      const label=cmd==='workspace_io'?arg.op:cmd;
+      metrics.calls[label]=(metrics.calls[label]??0)+1;
+      if(cmd==='sync_mail_send'){
+        metrics.firstSendMs??=performance.now()-started;
+        metrics.offeredPayloadChars+=arg.args.payload.length;
+      }
+    }
     if(cmd==='workspace_launch_mode')return !!oneShot;
     if(cmd==='workspace_report_sync'){reports.push(arg.message);return;}
     if(cmd==='workspace_choose')return dir;
@@ -91,7 +104,11 @@ async function device(name,oneShot){
       await walk(arg.path?arg.path+'/':'');
       return rows;
     }
-    case 'read': return (await readFile(path)).toString('base64');
+    case 'read': {
+      const data=await readFile(path);
+      if(metrics)metrics.readBytes+=data.length;
+      return data.toString('base64');
+    }
     case 'rmdir': await rmdir(path);return;
     case 'mkdir': await mkdir(path,{recursive:true}); return;
     case 'write':
@@ -105,12 +122,19 @@ async function device(name,oneShot){
     throw Error('Unknown operation');
   });
   await page.addInitScript(()=>window.__TAURI_INTERNALS__={invoke:(cmd,args)=>window.nativeInvoke(cmd,args)});
+  if(performanceMode)await page.addInitScript(installCounters);
   await page.goto('http://127.0.0.1:'+server.address().port);
   if(!oneShot){
     await page.getByLabel('Почтовый адрес').fill('test@mail.ru');
     await page.getByLabel('Пароль приложения').fill('local-test-only');
   }
-  return {dir,page,reports,fetches,smtpProfiles};
+  return {dir,page,reports,fetches,smtpProfiles,
+    startMetrics(){
+      metrics={calls:{},firstSendMs:null,readBytes:0,offeredPayloadChars:0};
+      started=performance.now();
+    },
+    finishMetrics(){const result=metrics;metrics=undefined;return result;}
+  };
 }
 async function syncStatus(d,timeout){
   await d.page.getByRole('button',{name:'Синхронизировать',exact:true}).click();
@@ -122,7 +146,7 @@ async function sync(d,timeout){
   assert.match(status,/Почта приняла:/);
   return status;
 }
-try{
+async function runRegression(){
   const left=await device('pc'),right=await device('phone');
   await left.page.getByRole('button',{name:'Создать ключ'}).click();
   const key=await left.page.getByLabel('Ключ пространства').inputValue();
@@ -393,4 +417,12 @@ try{
     assert.doesNotMatch(await sync(receiver),/Повреждённых писем пропущено/);
   }
   console.log('UI sync regression scenarios passed.');
+}
+try{
+  if(performanceMode){
+    await runSyncPerformance({
+      device,syncStatus,messages,
+      interruptAfter(accepted){failAfter=accepted;},
+    });
+  }else await runRegression();
 }finally{await browser.close();server.close();await rm(temp,{recursive:true,force:true});}

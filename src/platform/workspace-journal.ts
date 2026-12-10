@@ -1,0 +1,130 @@
+import type {State} from '../core/folder-sync';
+import type {MailFormat} from '../core/mail-packet';
+
+export type MailFailure='invalidMessage'|'invalidPacket';
+export type Journal=State & {cursor:number;validity:string|null;policy?:string;headerScan?:boolean;incomplete?:Record<string,number[]>;
+  waiting?:Record<string,{format:MailFormat;path:string;size:number}>;
+  obsolete?:Record<string,{path:string;device?:string}>;invalidMail?:Record<number,MailFailure>};
+
+const maps=['known','seen','outgoing','deferredRemovals','incomplete','waiting','obsolete','invalidMail'] as const;
+type MapName=typeof maps[number];
+type Row={map:MapName;key:string;value:unknown}|{head:Omit<Journal,MapName>};
+type JournalMap=Record<string,unknown>;
+
+const rows=(prefix:string)=>IDBKeyRange.bound([prefix],[prefix,[]]);
+const table=(state:Journal,name:MapName)=>state[name] as JournalMap|undefined;
+
+function read(tx:IDBTransaction,prefix:string,ready:(state:Journal|undefined)=>void){
+  const store=tx.objectStore('sync');
+  const snapshot=store.get(prefix);
+  const changes=store.getAll(rows(prefix));
+  changes.onsuccess=()=>{
+    const entries=changes.result as Row[];
+    const head=entries.find(row=>'head' in row);
+    const state=snapshot.result as Journal|undefined;
+    const merged=head&&'head' in head?{known:{},seen:{},...state,...head.head}:state;
+    for(const entry of entries){
+      if('head' in entry || !merged)continue;
+      const map=table(merged,entry.map)??((merged as Record<string,unknown>)[entry.map]={}) as JournalMap;
+      if(entry.value===undefined)delete map[entry.key];
+      else Object.defineProperty(map,entry.key,{value:entry.value,writable:true,enumerable:true,configurable:true});
+    }
+    ready(merged);
+  };
+}
+
+export function readJournal(db:IDBDatabase,prefix:string){
+  return new Promise<Journal|undefined>((resolve,reject)=>{
+    const tx=db.transaction('sync','readonly');
+    let state:Journal|undefined;
+    read(tx,prefix,result=>{state=result;});
+    tx.oncomplete=()=>resolve(state);
+    tx.onabort=()=>reject(tx.error);
+  });
+}
+
+// Keep the original snapshot key and database version for downgrade. A clean
+// cycle folds committed deltas into that snapshot atomically. After a process
+// crash, restart this version to recover and checkpoint before downgrading.
+export function checkpointJournal(db:IDBDatabase,prefix:string){
+  return new Promise<void>((resolve,reject)=>{
+    const tx=db.transaction('sync','readwrite');
+    const store=tx.objectStore('sync');
+    const changes=store.count(rows(prefix));
+    changes.onsuccess=()=>{
+      if(!changes.result)return;
+      read(tx,prefix,state=>{
+        if(state)store.put(state,prefix);
+        store.delete(rows(prefix));
+      });
+    };
+    tx.oncomplete=()=>resolve();
+    tx.onabort=()=>reject(tx.error);
+  });
+}
+
+export function trackJournal(db:IDBDatabase,prefix:string,initial:Journal,hasSnapshot:boolean){
+  const dirty=new Map<MapName,Set<string>>();
+  const mark=(name:MapName,key:string)=>{
+    const keys=dirty.get(name)??new Set<string>();
+    keys.add(key);
+    dirty.set(name,keys);
+  };
+  function wrap(name:MapName,map:JournalMap){
+    return new Proxy(map,{
+      set(target,key,value){
+        if(typeof key==='string')mark(name,key);
+        return Reflect.set(target,key,value);
+      },
+      deleteProperty(target,key){
+        if(typeof key==='string')mark(name,key);
+        return Reflect.deleteProperty(target,key);
+      }
+    });
+  }
+  for(const name of maps){
+    const map=table(initial,name);
+    if(map)Reflect.set(initial,name,wrap(name,map));
+  }
+  const state=new Proxy(initial,{
+    set(target,key,value){
+      const name=maps.find(name=>name===key);
+      if(!name)return Reflect.set(target,key,value);
+      for(const field of Object.keys(table(target,name)??{}))mark(name,field);
+      for(const field of Object.keys(value??{}))mark(name,field);
+      return Reflect.set(target,key,value&&wrap(name,value));
+    },
+    deleteProperty(target,key){
+      const name=maps.find(name=>name===key);
+      if(name)for(const field of Object.keys(table(target,name)??{}))mark(name,field);
+      return Reflect.deleteProperty(target,key);
+    }
+  });
+  function metadata(){
+    const {device,cursor,validity,policy,headerScan}=state;
+    return {device,cursor,validity,policy,headerScan};
+  }
+  let savedHead=hasSnapshot?JSON.stringify(metadata()):undefined;
+  async function save(){
+    const head=metadata();
+    const signature=JSON.stringify(head);
+    if(!dirty.size&&signature===savedHead)return;
+    await new Promise<void>((resolve,reject)=>{
+      const tx=db.transaction('sync','readwrite');
+      const store=tx.objectStore('sync');
+      tx.oncomplete=()=>resolve();
+      tx.onabort=()=>reject(tx.error);
+      if(signature!==savedHead)store.put({head},[prefix,'head']);
+      for(const [map,keys] of dirty){
+        for(const key of keys){
+          const entries=table(state,map);
+          const value=entries&&Object.hasOwn(entries,key)?entries[key]:undefined;
+          store.put({map,key,value},[prefix,'map',map,key]);
+        }
+      }
+    });
+    savedHead=signature;
+    dirty.clear();
+  }
+  return {state,save};
+}

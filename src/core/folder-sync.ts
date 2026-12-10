@@ -82,7 +82,8 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
   send:(batch:readonly Transfer[])=>Promise<void>,save:()=>Promise<void>) {
   const {listing,rules,ignore,present,skipped:oversized}=await scan(files,limit);
   let skipped=oversized;
-  const outgoing=state.outgoing??={};
+  state.outgoing??={};
+  const outgoing=state.outgoing;
   const batch:Transfer[]=[];
   const encoder=new TextEncoder();
   let batchBytes=0;

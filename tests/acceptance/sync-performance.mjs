@@ -12,11 +12,11 @@ export function installCounters(){
     metric.ms+=ms;
   }
   for(const name of ['encrypt','decrypt','digest']){
-    const original=SubtleCrypto.prototype[name];
-    SubtleCrypto.prototype[name]=async function(...args){
-      const started=performance.now();
+    const original=window.SubtleCrypto.prototype[name];
+    window.SubtleCrypto.prototype[name]=async function(...args){
+      const started=globalThis.performance.now();
       try{return await original.apply(this,args);}
-      finally{count(name,args.at(-1).byteLength,performance.now()-started);}
+      finally{count(name,args.at(-1).byteLength,globalThis.performance.now()-started);}
     };
   }
   for(const name of ['CompressionStream','DecompressionStream']){
@@ -27,8 +27,8 @@ export function installCounters(){
       }
     });
   }
-  const transaction=IDBDatabase.prototype.transaction;
-  IDBDatabase.prototype.transaction=function(...args){
+  const transaction=window.IDBDatabase.prototype.transaction;
+  window.IDBDatabase.prototype.transaction=function(...args){
     count(args[1]==='readwrite'?'idbWrite':'idbRead');
     return transaction.apply(this,args);
   };
@@ -45,14 +45,42 @@ function binaryFixture(size,label){
   return data;
 }
 
+async function seedOldJournal(page){
+  await page.evaluate(async()=>{
+    const db=await new Promise((resolve,reject)=>{
+      const req=window.indexedDB.open('workspace-files-v1',1);
+      req.onsuccess=()=>resolve(req.result);
+      req.onerror=()=>reject(req.error);
+    });
+    try{
+      await new Promise((resolve,reject)=>{
+        const tx=db.transaction('sync','readwrite');
+        const cursor=tx.objectStore('sync').openCursor();
+        cursor.onsuccess=()=>{
+          const row=cursor.result;
+          if(!row||typeof row.key!=='string'||row.key.includes(':')){tx.abort();return;}
+          const journal=row.value;
+          for(let index=0;index<50000;index++){
+            const id='00000000-0000-4000-8000-'+index.toString(16).padStart(12,'0');
+            journal.seen[id]=true;
+          }
+          row.update(journal);
+        };
+        tx.oncomplete=resolve;
+        tx.onabort=()=>reject(tx.error??Error('Missing legacy journal'));
+      });
+    }finally{db.close();}
+  });
+}
+
 export async function runSyncPerformance({device,syncStatus,messages,interruptAfter}){
   async function measure(name,d,expected){
     await d.page.evaluate(()=>{window.syncPerformance={};});
     const before=messages.length;
     d.startMetrics();
-    const started=performance.now();
+    const started=globalThis.performance.now();
     const result=await syncStatus(d,120000);
-    const totalMs=performance.now()-started;
+    const totalMs=globalThis.performance.now()-started;
     const native=d.finishMetrics();
     const browser=await d.page.evaluate(()=>window.syncPerformance);
     assert.match(result,expected);
@@ -68,11 +96,20 @@ export async function runSyncPerformance({device,syncStatus,messages,interruptAf
     await sender.page.getByRole('button',{name:'Создать ключ'}).click();
     const key=await sender.page.getByLabel('Ключ пространства').inputValue();
     await receiver.page.getByLabel('Ключ пространства').fill(key);
+    const aged=await device('performance-aged-'+run);
+    await aged.page.getByLabel('Ключ пространства').fill(key);
+    for(const d of [receiver,aged])assert.match(await syncStatus(d),/Почта приняла: 0/);
+    await seedOldJournal(aged.page);
     const text='Tessera synthetic text fixture\n'.repeat(16);
     for(let i=0;i<1000;i++)await writeFile(join(sender.dir,'note-'+i+'.txt'),text);
     const out=await measure(run+'/text/send',sender,/Почта приняла: 1000/);
     assert.equal(out.acceptedLetters,1);
-    await measure(run+'/text/receive',receiver,/Обновлено: 1000/);
+    const receivers=run===2?[[aged,'text/aged'],[receiver,'text/receive']]:[[receiver,'text/receive'],[aged,'text/aged']];
+    for(const [d,label] of receivers){
+      await measure(run+'/'+label,d,/Обновлено: 1000/);
+      assert.equal(await readFile(join(d.dir,'note-999.txt'),'utf8'),text);
+    }
+    await aged.page.context().close();
     assert.equal(await readFile(join(receiver.dir,'note-999.txt'),'utf8'),text);
     for(let i=1;i<=2;i++){
       const idle=await measure(run+'/idle/'+i,receiver,/Почта приняла: 0 · Обновлено: 0/);

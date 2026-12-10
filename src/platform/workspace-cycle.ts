@@ -1,4 +1,5 @@
-import {apply,applyDeferredRemovals,collect,digest,hasLocalChanges,safePath,scan,type Packet,type State} from '../core/folder-sync';
+import {checkpointJournal,readJournal,trackJournal,type MailFailure} from './workspace-journal';
+import {apply,applyDeferredRemovals,collect,digest,hasLocalChanges,safePath,scan,type Packet} from '../core/folder-sync';
 import {parseSyncInvitation} from '../core/sync-pairing';
 import {currentMailFormat,importWorkspaceKey,InvalidMailPacket,mailFormats,type MailFormat} from '../core/mail-packet';
 import {partSizes,packetBytes,sendBatch} from '../core/mail-batch';
@@ -10,10 +11,6 @@ const encoder=new TextEncoder();
 const decoder=new TextDecoder();
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const maxSize=64*1024*1024;
-type MailFailure='invalidMessage'|'invalidPacket';
-type Journal=State & {cursor:number;validity:string|null;policy?:string;headerScan?:boolean;incomplete?:Record<string,number[]>;
-  waiting?:Record<string,{format:MailFormat;path:string;size:number}>;
-  obsolete?:Record<string,{path:string;device?:string}>;invalidMail?:Record<number,MailFailure>};
 async function openStore(){
   return new Promise<IDBDatabase>((ok,fail)=>{
     const request=indexedDB.open('workspace-files-v1',1);
@@ -62,7 +59,7 @@ export async function checkLocalWorkspace(folder:string,account:MailAccount,invi
   const prefix=await journalKey(folder,account,await digest(parseSyncInvitation(invitation)));
   const db=await openStore();
   try{
-    const state=await storeValue<Journal|undefined>(db,prefix,'get');
+    const state=await readJournal(db,prefix);
     return await hasLocalChanges(files,state??{known:{}},limit,signal);
   }finally{db.close();}
 }
@@ -94,11 +91,14 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
   const mailCache=prefix+':mail-page:';
   try {
     await clearMailCache(db,mailCache);
-    const state:Journal=await storeValue<Journal|undefined>(db,prefix,'get')??{device:crypto.randomUUID(),known:{},seen:{},cursor:0,validity:null};
-    const incomplete=state.incomplete??={};
-    const waiting=state.waiting??={};
-    const obsolete=state.obsolete??={};
-    const save=()=>storeValue<void>(db,prefix,'put',state);
+    const previous=await readJournal(db,prefix);
+    const {state,save}=trackJournal(db,prefix,previous??{device:crypto.randomUUID(),known:{},seen:{},cursor:0,validity:null},!!previous);
+    state.incomplete??={};
+    const incomplete=state.incomplete;
+    state.waiting??={};
+    const waiting=state.waiting;
+    state.obsolete??={};
+    const obsolete=state.obsolete;
     if(!state.headerScan){state.cursor=0;state.headerScan=true;}
     await save();
     let sent=0;
@@ -121,7 +121,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
     async function* incoming(page:Page,boundary:number,applying:boolean,cached=false){
       function reject(uid:number,reason:MailFailure){
         invalid.set(uid,reason);
-        if(applying)(state.invalidMail??={})[uid]=reason;
+        if(applying){state.invalidMail??={};state.invalidMail[uid]=reason;}
       }
       for(const {uid,source} of page.invalidMessages??[]){
         if(uid<=boundary&&(!source||formats.has(source)))reject(uid,'invalidMessage');
@@ -287,6 +287,8 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       deferred:Object.values(state.deferredRemovals??{}).filter(event=>!ignore(event.path)).length,
       waiting:Object.values(waiting).filter(entry=>!ignore(entry.path)&&entry.size<=limit).length};
   }finally{
-    try{await clearMailCache(db,mailCache);}finally{db.close();}
+    try{await checkpointJournal(db,prefix);}finally{
+      try{await clearMailCache(db,mailCache);}finally{db.close();}
+    }
   }
 }

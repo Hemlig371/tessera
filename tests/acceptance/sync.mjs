@@ -49,7 +49,7 @@ async function device(name,oneShot){
       const label=cmd==='workspace_io'?arg.op:cmd;
       metrics.calls[label]=(metrics.calls[label]??0)+1;
       if(cmd==='sync_mail_send'){
-        metrics.firstSendMs??=performance.now()-started;
+        metrics.firstSendMs??=globalThis.performance.now()-started;
         metrics.offeredPayloadChars+=arg.args.payload.length;
       }
     }
@@ -131,7 +131,7 @@ async function device(name,oneShot){
   return {dir,page,reports,fetches,smtpProfiles,
     startMetrics(){
       metrics={calls:{},firstSendMs:null,readBytes:0,offeredPayloadChars:0};
-      started=performance.now();
+      started=globalThis.performance.now();
     },
     finishMetrics(){const result=metrics;metrics=undefined;return result;}
   };
@@ -146,6 +146,67 @@ async function sync(d,timeout){
   assert.match(status,/Почта приняла:/);
   return status;
 }
+async function journalSnapshot(page){
+  return page.evaluate(async()=>{
+    const db=await new Promise((resolve,reject)=>{
+      const request=window.indexedDB.open('workspace-files-v1',1);
+      request.onsuccess=()=>resolve(request.result);
+      request.onerror=()=>reject(request.error);
+    });
+    try{
+      return await new Promise((resolve,reject)=>{
+        const tx=db.transaction('sync','readonly');
+        const store=tx.objectStore('sync');
+        const keys=store.getAllKeys();
+        const values=store.getAll();
+        tx.oncomplete=()=>{
+          const index=keys.result.findIndex(key=>typeof key==='string'&&!key.includes(':'));
+          resolve({snapshot:values.result[index],deltas:keys.result.filter(Array.isArray).length});
+        };
+        tx.onabort=()=>reject(tx.error);
+      });
+    }finally{db.close();}
+  });
+}
+
+async function journalRecovery(){
+  const deviceWithJournal=await device('journal-recovery');
+  const {page,dir}=deviceWithJournal;
+  await page.getByRole('button',{name:'Создать ключ'}).click();
+  await writeFile(join(dir,'old.txt'),'old');
+  await sync(deviceWithJournal);
+  const old=await journalSnapshot(page);
+  assert.ok(old.snapshot.known['old.txt']);
+  assert.equal(old.deltas,0);
+
+  await page.evaluate(()=>{
+    const put=window.IDBObjectStore.prototype.put;
+    window.IDBObjectStore.prototype.put=function(value,key){
+      const request=put.call(this,value,key);
+      if(typeof key==='string'&&!key.includes(':')&&value?.known){
+        window.IDBObjectStore.prototype.put=put;
+        this.transaction.abort();
+      }
+      return request;
+    };
+  });
+  const letters=messages.length;
+  await writeFile(join(dir,'new.txt'),'new');
+  assert.match(await syncStatus(deviceWithJournal),/Обмен не завершён/);
+  const interrupted=await journalSnapshot(page);
+  assert.deepEqual(interrupted.snapshot,old.snapshot);
+  assert.ok(interrupted.deltas>0);
+  assert.equal(messages.length,letters+1);
+
+  assert.match(await sync(deviceWithJournal),/Почта приняла: 0/);
+  const recovered=await journalSnapshot(page);
+  assert.equal(recovered.deltas,0);
+  assert.ok(recovered.snapshot.known['new.txt']);
+  assert.equal(recovered.snapshot.device,old.snapshot.device);
+  assert.equal(messages.length,letters+1);
+  await page.context().close();
+}
+
 async function runRegression(){
   const left=await device('pc'),right=await device('phone');
   await left.page.getByRole('button',{name:'Создать ключ'}).click();
@@ -416,6 +477,7 @@ async function runRegression(){
     assert.equal(await readFile(join(receiver.dir,'after.txt'),'utf8'),'after');
     assert.doesNotMatch(await sync(receiver),/Повреждённых писем пропущено/);
   }
+  if(!tls)await journalRecovery();
   console.log('UI sync regression scenarios passed.');
 }
 try{

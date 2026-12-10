@@ -376,18 +376,20 @@ fn fetch(args:&Value)->Result<Value,String>{
         .ok_or("imapMailboxFailed")? as usize;
     let Some(id)=session_id(args) else{return Imap::open(&a)?.page(after,limit);};
     let mut reusable=IMAP.lock().map_err(|_|"mailTransportFailed")?;
-    let saved=reusable.take().filter(|(token,owner,connection)|token==id&&owner==&a&&
-        connection.opened.elapsed()<Duration::from_secs(60));
+    let saved=reusable.take().filter(|(token,owner,_)|token==id&&owner==&a);
     let (mut connection,reused)=match saved{
-        Some((_,_,connection))=>(connection,true),
+        Some((_,_,connection)) if connection.opened.elapsed()<Duration::from_secs(60)=>(connection,true),
+        Some((_,_,connection))=>(connection.reopen(&a)?,false),
         None=>(Imap::open(&a)?,false),
     };
     let result=match connection.page(after,limit){
         Ok(page)=>page,
-        // Fetch is read-only. Retry from the same cursor after a stale or exhausted connection.
-        Err(_) if reused=>{
-            connection=Imap::open(&a)?;
-            connection.page(after,limit)?
+        // A grouped read is safe to retry. Keep an enumerated window across
+        // connections only when the mailbox generation still matches.
+        Err(_) if reused||limit>1=>{
+            let retry_limit=if connection.window.is_some(){1}else{limit};
+            connection=connection.reopen(&a)?;
+            connection.page(after,retry_limit)?
         },
         Err(error)=>return Err(error),
     };
@@ -399,7 +401,7 @@ struct Imap{
     validity:u32,
     next:u32,
     opened:Instant,
-    window:Option<(u64,u64,Vec<u32>)>,
+    window:Option<(u64,u64,Vec<crate::imap_transport::Candidate>)>,
 }
 impl Imap{
     fn open(a:&Account)->Result<Self,String>{
@@ -417,6 +419,14 @@ impl Imap{
         };
         Ok(Self{session,validity,next,opened:Instant::now(),window:None})
     }
+    fn reopen(self,account:&Account)->Result<Self,String>{
+        let validity=self.validity;
+        let window=self.window;
+        drop(self.session);
+        let mut next=Self::open(account)?;
+        if next.validity==validity{next.window=window;}
+        Ok(next)
+    }
     fn page(&mut self,after:u64,limit:usize)->Result<Value,String>{
         let start=after+1;
         let mut end=u64::from(self.next-1).min(start+511);
@@ -431,23 +441,36 @@ impl Imap{
                 },
                 _=>crate::imap_transport::candidate_uids(&mut self.session,start as u32,end as u32)?,
             };
-            for uids in found[..found.len().min(limit)].chunks(2){
-                let bodies=crate::imap_transport::bodies(&mut self.session,uids)?;
-                for (&uid,raw) in uids.iter().zip(bodies){
-                    last=u64::from(uid);
+            self.window=Some((after,end,found.clone()));
+            let mut selected=Vec::new();
+            let mut budget=MAX_INBOUND_MAIL;
+            for candidate in found.iter().take(limit){
+                let size=candidate.size.min(MAX_INBOUND_MAIL);
+                if size>budget{break;}
+                budget-=size;
+                selected.push(candidate.uid);
+            }
+            if !selected.is_empty(){
+                let bodies=crate::imap_transport::bodies(&mut self.session,&selected)?;
+                let mut bytes=0;
+                for (uid,raw) in selected.into_iter().zip(bodies){
                     if let Some(raw)=raw{
+                        if bytes+raw.len()>MAX_INBOUND_MAIL{break;}
+                        bytes+=raw.len();
                         let raw=String::from_utf8_lossy(&raw);
-                        if let Some(item)=message(last,&raw){
+                        if let Some(item)=message(u64::from(uid),&raw){
                             messages.push(item);
                         }else{
                             let head=raw.split_once("\r\n\r\n").or_else(||raw.split_once("\n\n")).map_or(raw.as_ref(),|(head,_)|head);
-                            invalid_messages.push(json!({"uid":last,"source":header(head,"X-Tessera-Source")}));
+                            invalid_messages.push(json!({"uid":uid,"source":header(head,"X-Tessera-Source")}));
                         }
                     }
+                    last=u64::from(uid);
                 }
             }
-            if found.len()<=limit{last=end;}
-            else{self.window=Some((last,end,found.into_iter().skip(limit).collect()));}
+            let remaining:Vec<_>=found.into_iter().filter(|item|u64::from(item.uid)>last).collect();
+            if remaining.is_empty(){last=end;self.window=None;}
+            else{self.window=Some((last,end,remaining));}
         }
         Ok(json!({"uidValidity":self.validity.to_string(),"lastFetchedUid":last.to_string(),"messages":messages,"invalidMessages":invalid_messages}))
     }
@@ -479,7 +502,7 @@ mod tests{
         let mut args=json!({"smtpHost":"localhost","smtpPort":3465,"imapHost":"localhost","imapPort":3993,
           "user":"sync","password":"ci-password","address":"sync@localhost","kind":"packet",
           "source":"12345678-1234-4123-8123-123456789abc","id":"87654321-4321-4433-8433-123456789abc",
-          "offset":-1,"payload":"c2Vzc2lvbi1maXh0dXJl","afterUid":0,"limit":2,
+          "offset":-1,"payload":"c2Vzc2lvbi1maXh0dXJl","afterUid":0,"limit":16,
           "sessionId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"});
         smtp_size(&args).unwrap();
         send(&args,dir.path().to_owned()).unwrap();
@@ -491,10 +514,10 @@ mod tests{
         assert_eq!(SMTP.lock().unwrap().as_ref().unwrap().3.opened,smtp_opened);
         let page=fetch(&args).unwrap();
         let opened=IMAP.lock().unwrap().as_ref().unwrap().2.opened;
-        assert_eq!(page["messages"].as_array().unwrap().len(),2);
+        assert_eq!(page["messages"].as_array().unwrap().len(),4);
         args["afterUid"]=json!(page["lastFetchedUid"].as_str().unwrap().parse::<u64>().unwrap());
         let next=fetch(&args).unwrap();
-        assert_eq!(next["messages"].as_array().unwrap().len(),2);
+        assert_eq!(next["messages"].as_array().unwrap().len(),0);
         assert_eq!(IMAP.lock().unwrap().as_ref().unwrap().2.opened,opened);
         SMTP.lock().unwrap().take();
         IMAP.lock().unwrap().take();

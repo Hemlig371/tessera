@@ -74,7 +74,8 @@ class SyncMailPlugin : Plugin() {
         var window:HeaderWindow?=null
         override fun close()=channel.close()
     }
-    private data class HeaderWindow(val cursor:Long,val end:Long,val candidates:List<Long>)
+    private data class Candidate(val uid:Long,val size:Int)
+    private data class HeaderWindow(val cursor:Long,val end:Long,val candidates:List<Candidate>)
     private data class Session<T:AutoCloseable>(val id:String,val owner:Account,val transport:T)
     private val smtpLock=Any()
     private val imapLock=Any()
@@ -210,22 +211,29 @@ class SyncMailPlugin : Plugin() {
         head.lineSequence().firstOrNull { it.substringBefore(':').equals(name,true) }
             ?.substringAfter(':')?.trim()
 
-    private fun fetchLiterals(channel:Channel,tag:String,range:String,section:String,consume:(Long,ByteArray)->Unit) {
+    private fun fetchLiterals(channel:Channel,tag:String,range:String,section:String,consume:(Long,ByteArray,Int?)->Unit) {
         val fetchLine=Regex("^\\* \\d+ FETCH \\(",RegexOption.IGNORE_CASE)
         val uidField=Regex("\\bUID[ \\t]+(\\d+)\\b",RegexOption.IGNORE_CASE)
         val bodyField=Regex("BODY\\["+Regex.escape(section)+"\\](?:[ \\t]+)",RegexOption.IGNORE_CASE)
         val literal=Regex("\\{(\\d+)\\}$")
-        imap(channel,tag,"UID FETCH $range (UID BODY.PEEK[$section])") { line,ch ->
+        val messageSize=Regex("""\bRFC822[.]SIZE[ \t]+(\d+)\b""",RegexOption.IGNORE_CASE)
+        val sizes=if(section=="HEADER")" RFC822.SIZE" else ""
+        var remaining=2*MAX_INBOUND_MAIL
+        imap(channel,tag,"UID FETCH $range (UID$sizes BODY.PEEK[$section])") { line,ch ->
             if(fetchLine.containsMatchIn(line) && bodyField.containsMatchIn(line)) {
                 val size=literal.find(line)?.groupValues?.get(1)?.toIntOrNull()
                     ?: throw IllegalStateException("imapFetchFailed")
+                if(size>remaining)throw IllegalStateException("imapFetchFailed")
+                remaining-=size
                 val raw=ch.literal(size)
                 val tail=ch.line()
                 if(!tail.trimEnd().endsWith(")"))throw IllegalStateException("imapFetchFailed")
                 val uid=uidField.find(line)?.groupValues?.get(1)?.toLongOrNull()
                     ?: uidField.find(tail)?.groupValues?.get(1)?.toLongOrNull()
                     ?: throw IllegalStateException("imapFetchFailed")
-                consume(uid,raw)
+                val advertised=messageSize.find(line)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: messageSize.find(tail)?.groupValues?.get(1)?.toIntOrNull()
+                consume(uid,raw,advertised)
             }
         }
     }
@@ -348,24 +356,25 @@ class SyncMailPlugin : Plugin() {
         launch(call) {
             val a=account(call,"imap")
             val after=call.data.optLong("afterUid",0)
-            val limit=call.getInt("limit") ?: 2
+            val limit=call.getInt("limit") ?: 16
             if(after !in 0L..4_294_967_295L || limit !in 1..16) throw IllegalArgumentException()
             synchronized(imapLock){
                 val id=sessionId(call)
                 val saved=imapSession
                 imapSession=null
-                val reused=id!=null && saved?.id==id && saved.owner==a &&
-                    System.nanoTime()-saved.transport.opened<60_000_000_000L
-                var session=if(reused)requireNotNull(saved).transport else{
+                val matching=saved?.takeIf { id!=null && it.id==id && it.owner==a }?.transport
+                val reused=matching!=null && System.nanoTime()-matching.opened<60_000_000_000L
+                var session=if(reused)requireNotNull(matching) else{
                     saved?.transport?.close()
-                    openImap(a)
+                    reopenImap(a,matching)
                 }
                 try{
                     val page=try{imapPage(session,after,limit)}catch(error:Exception){
-                        if(!reused)throw error
+                        if(!reused&&limit==1)throw error
+                        val retryLimit=if(session.window!=null)1 else limit
                         session.close()
-                        session=openImap(a)
-                        imapPage(session,after,limit)
+                        session=reopenImap(a,session)
+                        imapPage(session,after,retryLimit)
                     }
                     if(id!=null)imapSession=Session(id,a,session)
                     else session.close()
@@ -373,6 +382,12 @@ class SyncMailPlugin : Plugin() {
                 }catch(error:Exception){session.close();throw error}
             }
         }
+    }
+
+    private fun reopenImap(a:Account,previous:Imap?):Imap{
+        val next=openImap(a)
+        if(previous?.validity==next.validity)next.window=previous.window
+        return next
     }
 
     private fun openImap(a:Account):Imap{
@@ -415,33 +430,48 @@ class SyncMailPlugin : Plugin() {
         val messages=JSArray()
         val invalidMessages=JSArray()
         var lastFetchedUid=after
-        val found=sortedSetOf<Long>()
+        val found=sortedMapOf<Long,Candidate>()
         val start=after+1
         val saved=session.window
         session.window=null
         val end=if(saved?.cursor==after)saved.end else minOf(session.next-1,start+511)
-        if(saved?.cursor==after)found.addAll(saved.candidates)
-        else if(start<=end)fetchLiterals(ch,"a03","$start:$end","HEADER") { uid,raw ->
-            if(uid in start..end && header(raw.toString(Charsets.UTF_8),"X-Tessera-Wire")=="2")found.add(uid)
+        if(saved?.cursor==after)saved.candidates.forEach { found[it.uid]=it }
+        else if(start<=end)fetchLiterals(ch,"a03","$start:$end","HEADER") { uid,raw,size ->
+            if(uid in start..end && header(raw.toString(Charsets.UTF_8),"X-Tessera-Wire")=="2")
+                found[uid]=Candidate(uid,size?.takeIf { it>0 } ?: MAX_INBOUND_MAIL)
         }
-        for(uids in found.take(limit).chunked(2)) {
+        session.window=HeaderWindow(after,end,found.values.toList())
+        var budget=MAX_INBOUND_MAIL
+        val selected=found.values.take(limit).takeWhile {
+            budget-=minOf(it.size,MAX_INBOUND_MAIL)
+            budget>=0
+        }.map { it.uid }
+        if(selected.isNotEmpty()){
             val bodies=mutableMapOf<Long,ByteArray>()
-            fetchLiterals(ch,"a04",uids.joinToString(","),"") { uid,raw ->
-                if(uid in uids)bodies[uid]=raw
+            fetchLiterals(ch,"a04",selected.joinToString(","),"") { uid,raw,_ ->
+                if(uid in selected)bodies[uid]=raw
             }
-            for(uid in uids){
+            var bytes=0
+            for(uid in selected){
+                val raw=bodies[uid]
+                if(raw!=null){
+                    if(bytes+raw.size>MAX_INBOUND_MAIL)break
+                    bytes+=raw.size
+                    val mime=raw.toString(Charsets.UTF_8)
+                    val separator=Regex("\r?\n\r?\n").find(mime)
+                    val head=separator?.let { mime.substring(0,it.range.first) } ?: mime
+                    val item=separator?.let { fetchMessage(uid,head,mime.substring(it.range.last+1)) }
+                    if(item!=null)messages.put(item)
+                    else invalidMessages.put(JSObject().put("uid",uid).put("source",header(head,"X-Tessera-Source")))
+                }
                 lastFetchedUid=uid
-                val raw=bodies[uid] ?: continue
-                val mime=raw.toString(Charsets.UTF_8)
-                val separator=Regex("\r?\n\r?\n").find(mime)
-                val head=separator?.let { mime.substring(0,it.range.first) } ?: mime
-                val item=separator?.let { fetchMessage(uid,head,mime.substring(it.range.last+1)) }
-                if(item!=null)messages.put(item)
-                else invalidMessages.put(JSObject().put("uid",uid).put("source",header(head,"X-Tessera-Source")))
             }
         }
-        if(found.size<=limit && end>=start) lastFetchedUid=maxOf(lastFetchedUid,end)
-        if(found.size>limit)session.window=HeaderWindow(lastFetchedUid,end,found.drop(limit))
+        val remaining=found.values.filter { it.uid>lastFetchedUid }
+        if(remaining.isEmpty()){
+            lastFetchedUid=maxOf(lastFetchedUid,end)
+            session.window=null
+        }else session.window=HeaderWindow(lastFetchedUid,end,remaining)
         return JSObject().apply {
             put("uidValidity",session.validity.toString())
             put("lastFetchedUid",lastFetchedUid.toString())

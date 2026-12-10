@@ -77,7 +77,18 @@ async function device(name,oneShot){
       fetches.push(arg.args.afterUid);
       if(tls)return tls.fetch(arg.args.afterUid,cutoff);
       if(arg.args.afterUid>=failFetchAfter)throw Error('mailTimeout');
+      let budget=22*1024*1024;
       const batch=messages.filter(m=>m.uid>arg.args.afterUid&&m.uid<=cutoff).slice(0,arg.args.limit);
+      const overflow=batch.findIndex(message=>{
+        const length=message.payload?.length??0;
+        budget-=length+2*Math.ceil(length/76)+4096;
+        return budget<0;
+      });
+      if(overflow>=0)batch.length=overflow;
+      if(failFetchAfter!==Infinity){
+        const boundary=batch.findIndex(message=>message.uid>failFetchAfter);
+        if(boundary>=0)batch.length=boundary;
+      }
       return {uidValidity:'1',lastFetchedUid:String(batch.at(-1)?.uid??arg.args.afterUid),
         messages:batch.filter(m=>!m.invalid),
         invalidMessages:batch.filter(m=>m.invalid).map(({uid,source})=>({uid,source}))};

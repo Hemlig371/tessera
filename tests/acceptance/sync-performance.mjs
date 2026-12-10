@@ -123,7 +123,7 @@ export async function runSyncPerformance({device,syncStatus,messages,interruptAf
     const groupOut=await measure(run+'/binary/send',sender,/Почта приняла: 5/);
     assert.ok(groupOut.acceptedLetters>2);
     const groupIn=await measure(run+'/binary/receive',receiver,/Обновлено: 5/);
-    assert.ok(groupIn.calls.sync_mail_fetch>2);
+    assert.equal(groupIn.calls.sync_mail_fetch,2);
     for(const [i,data] of group.entries())assert.deepEqual(await readFile(join(receiver.dir,'binary-'+i)),data);
     const binary=binaryFixture(8*1024*1024,'multipart');
     await writeFile(join(sender.dir,'multipart.bin'),binary);

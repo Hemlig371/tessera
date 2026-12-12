@@ -190,7 +190,21 @@ export async function collect(files:Files,state:State,limit:number,full:boolean,
   await flush();
   return {ignore,skipped,rules};
 }
-export async function apply(files:Files,state:State,e:Operation,bytes:Uint8Array<ArrayBuffer>){
+// Own the decoded array until apply consumes it. No caller can mutate the
+// checked bytes, and a Files adapter cannot reuse a check after a write.
+type CheckedFile={readonly kind:'checked';readonly byteLength:number};
+const checkedFiles=new WeakMap<IncomingBody,{bytes:Uint8Array<ArrayBuffer>;hash:string}>();
+export async function checkFileBody(body:string,size:number,hash:string){
+  const bytes=un64(body);
+  if(bytes.length!==size)throw Error('invalidPacket');
+  if(await digest(bytes)!==hash)throw Error('invalidFile');
+  const token:CheckedFile={kind:'checked',byteLength:size};
+  checkedFiles.set(token,{bytes,hash});
+  return token;
+}
+export type IncomingBody=Uint8Array<ArrayBuffer>|CheckedFile;
+
+export async function apply(files:Files,state:State,e:Operation,body:IncomingBody){
   if(!safePath(e.path))throw Error('unsupportedPath');
   if(state.seen[e.id])return;
   let result:'updated'|'removed'|'conflict'|undefined;
@@ -241,7 +255,11 @@ export async function apply(files:Files,state:State,e:Operation,bytes:Uint8Array
       state.known[e.path]=known(e);
     }
   }else{
-    if(await digest(bytes)!==e.hash || bytes.length!==e.size)throw Error('invalidFile');
+    const checked=checkedFiles.get(body);
+    if(checked)checkedFiles.delete(body);
+    const bytes=checked?.bytes??body;
+    if(!(bytes instanceof Uint8Array)||bytes.length!==e.size||
+      (checked?.hash??await digest(bytes))!==e.hash)throw Error('invalidFile');
     const fromDirectory=prev?.dir && !prev.deleted && prev.id===e.base;
     const present=await files.kind(e.path);
     const local=prev && !prev.deleted?prev:null;

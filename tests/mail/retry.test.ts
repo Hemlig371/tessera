@@ -1,5 +1,5 @@
 import {expect,it} from 'vitest';
-import {apply,collect,digest,type Files,type Operation,type State,type Transfer} from '../../src/core/folder-sync';
+import {apply,checkFileBody,collect,digest,type Files,type Operation,type State,type Transfer} from '../../src/core/folder-sync';
 
 it('reuses an event after an ambiguous SMTP outcome',async()=>{
   const bytes=new TextEncoder().encode('offline change');
@@ -97,4 +97,18 @@ it('excludes an oversized local file from incoming as well as outgoing changes',
   const result=await collect(files,{device:'local',known:{},seen:{}},100,false,async()=>{throw Error('unexpected send');},async()=>{});
   expect(result.ignore('notes.csv')).toBe(true);
   expect(result.skipped).toBe(1);
+});
+
+it('binds a one-use body to the verified digest',async()=>{
+  const hash=await digest(new Uint8Array([97]));
+  const event:Operation={id:'a',device:'sender',op:'file',path:'a',hash,size:1,time:0,base:null};
+  const state=():State=>({device:'receiver',known:{},seen:{}});
+  const files:Files={kind:async()=>null,write:async(_path,bytes)=>{bytes.fill(0);},
+    list:async()=>[],read:async()=>new Uint8Array(),mkdir:async()=>{},remove:async()=>{},rmdir:async()=>{}};
+  await expect(checkFileBody('Yg==',1,hash)).rejects.toThrow('invalidFile');
+  const body=await checkFileBody('YQ==',1,hash);
+  await expect(apply(files,state(),event,body)).resolves.toBe('updated');
+  await expect(apply(files,state(),event,body)).rejects.toThrow('invalidFile');
+  const other=await checkFileBody('YQ==',1,hash);
+  await expect(apply(files,state(),{...event,hash:'0'.repeat(64)},other)).rejects.toThrow('invalidFile');
 });

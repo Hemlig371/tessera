@@ -1,6 +1,6 @@
 import {stagedMail} from './staged-mail';
 import {compactJournal,readJournal,trackJournal,type MailFailure} from './workspace-journal';
-import {apply,applyDeferredRemovals,collect,digest,hasLocalChanges,safePath,scan,type Packet} from '../core/folder-sync';
+import {apply,checkFileBody,type IncomingBody,applyDeferredRemovals,collect,digest,hasLocalChanges,safePath,scan,type Packet} from '../core/folder-sync';
 import {parseSyncInvitation} from '../core/sync-pairing';
 import {currentMailFormat,importWorkspaceKey,InvalidMailPacket,mailFormats,type MailFormat} from '../core/mail-packet';
 import {partSizes,packetBytes,sendBatch} from '../core/mail-batch';
@@ -64,7 +64,7 @@ export async function checkLocalWorkspace(folder:string,account:MailAccount,invi
     return await hasLocalChanges(files,state??{known:{}},limit,signal);
   }finally{db.close();}
 }
-type DecodedMail={packets:Packet[];rawSize:number;bytes:Map<Packet,Uint8Array<ArrayBuffer>>};
+type DecodedMail={packets:Packet[];rawSize:number;bytes:Map<Packet,IncomingBody>};
 async function readMessage(item:Item,key:CryptoKey,format:MailFormat):Promise<DecodedMail>{
   const raw=await decryptMailItem(item,key,format);
   const decoded=JSON.parse(decoder.decode(raw));
@@ -197,8 +197,9 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
           if(!cached){
             const keepBodies=decoded.canKeepBodies(item,parsed);
             for(const packet of parsed.packets){
-              const bytes=packetBytes(packet,packet.partSize??partSizes[format]);
-              if(packet.count===1&&packet.event.op==='file'&&await digest(bytes)!==packet.event.hash)throw Error('invalidFile');
+              const bytes=packet.count===1&&packet.event.op==='file'
+                ?await checkFileBody(packet.body,packet.event.size,packet.event.hash)
+                :packetBytes(packet,packet.partSize??partSizes[format]);
               if(keepBodies)parsed.bytes.set(packet,bytes);
             }
             decoded.put(item,format,parsed);
@@ -222,7 +223,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
         delete incomplete[transfer];
       }
     }
-    async function receive(item:Item,packet:Packet,format:MailFormat,verified?:Uint8Array<ArrayBuffer>){
+    async function receive(item:Item,packet:Packet,format:MailFormat,verified?:IncomingBody){
       const event=packet.event;
       if(state.seen[event.id])return;
       const retired=obsolete[event.id];
@@ -247,7 +248,8 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
           const block=parsed.packets.find(candidate=>candidate.event.id===event.id&&candidate.part===part&&candidate.partSize===packet.partSize);
           if(!block||block.part!==part||block.count!==packet.count||
             JSON.stringify(block.event)!==JSON.stringify(event))throw Error('invalidParts');
-          bytes.set(parsed.bytes.get(block)??packetBytes(block,size),part*size);
+          const cached=parsed.bytes.get(block);
+          bytes.set(cached instanceof Uint8Array?cached:packetBytes(block,size),part*size);
         }
       }
       progress('Получение пакета');

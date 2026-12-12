@@ -193,7 +193,8 @@ async function journalSnapshot(page){
             else known[row.key]=row.value;
           }
           const staged=keys.result.filter(key=>Array.isArray(key)&&key[0].endsWith(':staged-mail'));
-          resolve({snapshot,known,deltas:deltas.length,
+          const history=keys.result.flatMap((key,i)=>Array.isArray(key)&&key[0]===prefix+':history'?[[...key,values.result[i]]]:[]);
+          resolve({snapshot,known,history,deltas:deltas.length,
             stagedBodies:staged.filter(key=>key[1]==='body').length,
             stagedSlots:staged.filter(key=>key[1]==='slot').length});
         };
@@ -201,6 +202,123 @@ async function journalSnapshot(page){
       });
     }finally{db.close();}
   });
+}
+
+async function journalMigration(){
+  const d=await device('legacy-journal');
+  const {page,dir}=d;
+  await page.getByRole('button',{name:'Создать ключ'}).click();
+  const paths=['seen.txt','obsolete.txt','fresh.txt'];
+  for(const path of paths)await writeFile(join(dir,path),path);
+  await sync(d);
+  const letters=messages.length;
+  const {snapshot}=await journalSnapshot(page);
+  for(const path of paths)await unlink(join(dir,path));
+  const [seen,obsolete,fresh]=paths.map(path=>snapshot.known[path]);
+  const tombstone={...seen,id:crypto.randomUUID(),deleted:true};
+  // Rewind onto real authenticated mail. The third ID shares a bucket
+  // with an unrelated processed operation and must still be applied.
+  snapshot.cursor=0;
+  snapshot.known={[paths[0]]:tombstone};
+  snapshot.obsolete={[obsolete.id]:{path:paths[1],device:snapshot.device}};
+  const collision=(fresh.id[0]==='0'?'1':'0')+fresh.id.slice(1);
+  snapshot.seen={[collision]:true};
+  for(let i=0;i<400;i++)snapshot.seen[crypto.randomUUID()]=true;
+  await page.evaluate(async({snapshot,id})=>{
+    const db=await new Promise(resolve=>{
+      const req=window.indexedDB.open('workspace-files-v1');
+      req.onsuccess=()=>resolve(req.result);
+    });
+    await new Promise((resolve,reject)=>{
+      const tx=db.transaction('sync','readwrite');
+      const store=tx.objectStore('sync');
+      const first=store.getKey(window.IDBKeyRange.lowerBound(''));
+      first.onsuccess=()=>{
+        const prefix=first.result;
+        store.clear();
+        store.put(snapshot,prefix);
+        store.put({map:'seen',key:id,value:true},[prefix,'map','seen',id]);
+        store.put({map:'invalidMail',key:'42',value:'invalidPacket'},[prefix,'map','invalidMail','42']);
+      };
+      tx.oncomplete=resolve;
+      tx.onabort=()=>reject(tx.error);
+    });
+    db.close();
+    const put=window.IDBObjectStore.prototype.put;
+    window.IDBObjectStore.prototype.put=function(value,key){
+      const req=put.call(this,value,key);
+      if(Array.isArray(key)&&key[1]==='v1'){
+        window.IDBObjectStore.prototype.put=put;
+        this.transaction.abort();
+      }
+      return req;
+    };
+  },{snapshot,id:seen.id});
+  assert.match(await syncStatus(d),/Обмен не завершён/);
+  const failed=await journalSnapshot(page);
+  assert.deepEqual(failed.snapshot,snapshot);
+  assert.equal(failed.deltas,2);
+  assert.equal(failed.history.length,0);
+  assert.equal(messages.length,letters);
+  assert.match(await sync(d),/Почта приняла: 0 · Обновлено: 1/);
+  assert.deepEqual(await readdir(dir),['fresh.txt']);
+  const migrated=await journalSnapshot(page);
+  assert.deepEqual(migrated.snapshot.seen,{});
+  assert.deepEqual(migrated.snapshot.known,{});
+  assert.ok(migrated.history.some(([,section,id,value])=>section==='invalidMail'&&id==='42'&&value==='invalidPacket'));
+  assert.ok(migrated.history.some(([,section,,ids])=>section==='seen'&&ids.includes(seen.id)));
+  await page.reload();
+  await writeFile(join(dir,'seen.txt'),'recreated');
+  assert.match(await sync(d),/Почта приняла: 1/);
+  const recreated=await journalSnapshot(page);
+  assert.equal(recreated.known['seen.txt'].origin.base,tombstone.id);
+  assert.ok(!recreated.history.some(([,section,id])=>section==='known'&&id==='seen.txt'));
+  assert.equal(messages.length,letters+1);
+  await page.context().close();
+}
+
+async function journalReceipts(){
+  const d=await device('legacy-receipts');
+  await d.page.getByRole('button',{name:'Создать ключ'}).click();
+  await writeFile(join(d.dir,'multipart.bin'),randomBytes(4400000));
+  const before=messages.length;
+  failAfter=1;
+  try{assert.match(await syncStatus(d),/Обмен не завершён/);}
+  finally{failAfter=Infinity;}
+  assert.equal(messages.length,before+1);
+  // A crash before the first compaction leaves only a header and deltas.
+  const {snapshot}=await journalSnapshot(d.page);
+  assert.equal(Object.keys(snapshot.sentParts).length,1);
+  await d.page.evaluate(async snapshot=>{
+    const db=await new Promise(resolve=>{
+      const req=window.indexedDB.open('workspace-files-v1');
+      req.onsuccess=()=>resolve(req.result);
+    });
+    await new Promise((resolve,reject)=>{
+      const tx=db.transaction('sync','readwrite');
+      const store=tx.objectStore('sync');
+      const first=store.getKey(window.IDBKeyRange.lowerBound(''));
+      first.onsuccess=()=>{
+        const prefix=first.result;
+        store.clear();
+        const {device,cursor,validity,headerScan}=snapshot;
+        store.put({head:{device,cursor,validity,headerScan}},[prefix,'head']);
+        for(const map of ['outgoing','sentParts']){
+          for(const [key,value] of Object.entries(snapshot[map])){
+            store.put({map,key,value},[prefix,'map',map,key]);
+          }
+        }
+      };
+      tx.oncomplete=resolve;
+      tx.onabort=()=>reject(tx.error);
+    });
+    db.close();
+  },snapshot);
+  assert.match(await sync(d),/Почта приняла: 1/);
+  assert.equal(messages.length,before+2);
+  assert.match(await sync(d),/Почта приняла: 0/);
+  assert.equal(messages.length,before+2);
+  await d.page.context().close();
 }
 
 async function journalRecovery(){
@@ -237,7 +355,7 @@ async function journalRecovery(){
         const keys=store.getAllKeys();
         keys.onsuccess=()=>{
           const prefix=keys.result.find(key=>typeof key==='string'&&!key.includes(':'));
-          store.put({map:'invalidMail',key:'42',value:'invalidPacket'},[prefix,'map','invalidMail','42']);
+          store.put('invalidPacket',[prefix+':history','invalidMail','42']);
           for(let index=0;index<1024;index++){
             const key='obsolete-'+index;
             store.put({map:'outgoing',key},[prefix,'map','outgoing',key]);
@@ -268,7 +386,7 @@ async function journalRecovery(){
   assert.match(await sync(deviceWithJournal),/Почта приняла: 0/);
   const recovered=await journalSnapshot(page);
   assert.equal(recovered.deltas,0);
-  assert.equal(recovered.snapshot.invalidMail[42],'invalidPacket');
+  assert.ok(recovered.history.some(([,section,id,value])=>section==='invalidMail'&&id==='42'&&value==='invalidPacket'));
   assert.ok(recovered.snapshot.known['new.txt']);
   assert.equal(recovered.snapshot.device,old.snapshot.device);
   assert.equal(messages.length,letters+1);
@@ -592,7 +710,12 @@ async function runRegression(){
   console.log('UI sync regression scenarios passed.');
 }
 try{
-  if(performanceMode){
+  if(process.argv.includes('--journal')){
+    await journalMigration();
+    await journalReceipts();
+    await journalRecovery();
+    console.log('Journal migration and recovery passed.');
+  }else if(performanceMode){
     await runSyncPerformance({
       device,syncStatus,messages,
       interruptAfter(accepted){failAfter=accepted;},

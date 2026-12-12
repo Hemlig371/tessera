@@ -14,6 +14,38 @@ type JournalMap=Record<string,unknown>;
 const rows=(prefix:string)=>IDBKeyRange.bound([prefix],[prefix,[]]);
 const table=(state:Journal,name:MapName)=>state[name] as JournalMap|undefined;
 
+function replay(map:JournalMap,entry:Extract<Row,{map:MapName}>){
+  if(entry.value===undefined)delete map[entry.key];
+  else Object.defineProperty(map,entry.key,{value:entry.value,writable:true,enumerable:true,configurable:true});
+}
+
+// The legacy snapshot is indivisible. Keep only the two local maps and
+// replay their deltas in the same transaction, including before first compaction.
+export function readLocalJournal(db:IDBDatabase,prefix:string){
+  return new Promise<Pick<State,'known'|'outgoing'>>((resolve,reject)=>{
+    const tx=db.transaction('sync','readonly');
+    const store=tx.objectStore('sync');
+    const local:Required<Pick<State,'known'|'outgoing'>>={known:{},outgoing:{}};
+    const snapshot=store.get(prefix);
+    snapshot.onsuccess=()=>{
+      const state=snapshot.result as Journal|undefined;
+      if(state){
+        local.known=state.known;
+        local.outgoing=state.outgoing??{};
+      }
+    };
+    for(const name of ['known','outgoing'] as const){
+      const key=[prefix,'map',name];
+      const changes=store.getAll(IDBKeyRange.bound(key,[...key,[]]));
+      changes.onsuccess=()=>{
+        for(const row of changes.result as Row[])if('map' in row&&row.map===name)replay(local[name],row);
+      };
+    }
+    tx.oncomplete=()=>resolve(local);
+    tx.onabort=()=>reject(tx.error);
+  });
+}
+
 function read(tx:IDBTransaction,prefix:string,ready:(state:Journal|undefined)=>void){
   const store=tx.objectStore('sync');
   const snapshot=store.get(prefix);
@@ -26,8 +58,7 @@ function read(tx:IDBTransaction,prefix:string,ready:(state:Journal|undefined)=>v
     for(const entry of entries){
       if('head' in entry || !merged)continue;
       const map=table(merged,entry.map)??((merged as Record<string,unknown>)[entry.map]={}) as JournalMap;
-      if(entry.value===undefined)delete map[entry.key];
-      else Object.defineProperty(map,entry.key,{value:entry.value,writable:true,enumerable:true,configurable:true});
+      replay(map,entry);
     }
     ready(merged);
   };
@@ -78,7 +109,7 @@ export function trackJournal(db:IDBDatabase,prefix:string,initial:Journal,hasSna
         return Reflect.set(target,key,value);
       },
       deleteProperty(target,key){
-        if(typeof key==='string')mark(name,key);
+        if(typeof key==='string'&&Object.hasOwn(target,key))mark(name,key);
         return Reflect.deleteProperty(target,key);
       }
     });

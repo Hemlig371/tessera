@@ -237,6 +237,7 @@ async function journalRecovery(){
         const keys=store.getAllKeys();
         keys.onsuccess=()=>{
           const prefix=keys.result.find(key=>typeof key==='string'&&!key.includes(':'));
+          store.put({map:'invalidMail',key:'42',value:'invalidPacket'},[prefix,'map','invalidMail','42']);
           for(let index=0;index<1024;index++){
             const key='obsolete-'+index;
             store.put({map:'outgoing',key},[prefix,'map','outgoing',key]);
@@ -267,6 +268,7 @@ async function journalRecovery(){
   assert.match(await sync(deviceWithJournal),/Почта приняла: 0/);
   const recovered=await journalSnapshot(page);
   assert.equal(recovered.deltas,0);
+  assert.equal(recovered.snapshot.invalidMail[42],'invalidPacket');
   assert.ok(recovered.snapshot.known['new.txt']);
   assert.equal(recovered.snapshot.device,old.snapshot.device);
   assert.equal(messages.length,letters+1);

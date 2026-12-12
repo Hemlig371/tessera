@@ -1,5 +1,5 @@
 import {stagedMail} from './staged-mail';
-import {compactJournal,readJournal,trackJournal,type MailFailure} from './workspace-journal';
+import {compactJournal,readLocalJournal,readJournal,trackJournal,type MailFailure} from './workspace-journal';
 import {apply,checkFileBody,type IncomingBody,applyDeferredRemovals,collect,digest,hasLocalChanges,safePath,scan,type Packet} from '../core/folder-sync';
 import {parseSyncInvitation} from '../core/sync-pairing';
 import {currentMailFormat,importWorkspaceKey,InvalidMailPacket,mailFormats,type MailFormat} from '../core/mail-packet';
@@ -60,8 +60,8 @@ export async function checkLocalWorkspace(folder:string,account:MailAccount,invi
   const prefix=await journalKey(folder,account,await digest(parseSyncInvitation(invitation)));
   const db=await openStore();
   try{
-    const state=await readJournal(db,prefix);
-    return await hasLocalChanges(files,state??{known:{}},limit,signal);
+    const state=await readLocalJournal(db,prefix);
+    return await hasLocalChanges(files,state,limit,signal);
   }finally{db.close();}
 }
 type DecodedMail={packets:Packet[];rawSize:number;bytes:Map<Packet,IncomingBody>};

@@ -207,6 +207,16 @@ export async function checkFileBody(body:string,size:number,hash:string){
 }
 export type IncomingBody=Uint8Array<ArrayBuffer>|CheckedFile;
 
+// Verification needs the digest only. Keep the read fallback for adapters
+// without the native streaming scan and fail closed on malformed replies.
+async function existingHash(files:Files,path:string){
+  if(!files.hashes)return digest(await files.read(path));
+  const result=await files.hashes([path],64*1024*1024);
+  const hash=result[0];
+  if(result.length!==1||typeof hash!=='string'||!/^[0-9a-f]{64}$/.test(hash))throw Error('workspaceUnavailable');
+  return hash;
+}
+
 export async function apply(files:Files,state:State,e:Operation,body:IncomingBody){
   if(!safePath(e.path))throw Error('unsupportedPath');
   if(state.seen[e.id])return;
@@ -277,12 +287,12 @@ export async function apply(files:Files,state:State,e:Operation,body:IncomingBod
       if(await digest(content)!==displaced.hash)throw Error('workspaceChanged');
       const existing=await files.kind(copy);
       if(!existing)await files.write(copy,content,null);
-      else if(await digest(await files.read(copy))!==displaced.hash)throw Error('conflictNameOccupied');
+      else if(await existingHash(files,copy)!==displaced.hash)throw Error('conflictNameOccupied');
       state.known[copy]={id:displaced.id,hash:displaced.hash,modifiedMs:displaced.modifiedMs,dir:false,deleted:false};
     }
     if(action==='apply'||action==='keep-local-copy'){
       if(local?.hash!==e.hash){
-        const actual=present==='file'?await digest(await files.read(e.path)):null;
+        const actual=present==='file'?await existingHash(files,e.path):null;
         if(actual!==e.hash){
           if(fromDirectory && present==='dir'){
             if((await files.list(undefined,e.path)).some(entry=>entry.path.startsWith(e.path+'/')))return 'deferred';

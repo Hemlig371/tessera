@@ -112,3 +112,24 @@ it('binds a one-use body to the verified digest',async()=>{
   const other=await checkFileBody('YQ==',1,hash);
   await expect(apply(files,state(),{...event,hash:'0'.repeat(64)},other)).rejects.toThrow('invalidFile');
 });
+
+it('checks existing content by native hash and keeps the write precondition',async()=>{
+  const bytes=new TextEncoder().encode('after');
+  const hash=await digest(bytes);
+  const prior=await digest(new TextEncoder().encode('before'));
+  const base=crypto.randomUUID();
+  const event:Operation={id:crypto.randomUUID(),device:crypto.randomUUID(),path:'file',op:'file',base,hash,size:bytes.length,time:2};
+  const state:State={device:crypto.randomUUID(),known:{file:{id:base,dir:false,deleted:false,modifiedMs:1,hash:prior}},seen:{}};
+  const writes:(string|null)[]=[];
+  const files:Files={
+    list:async()=>[],kind:async()=>'file',read:async()=>{throw Error('unexpected read');},
+    hashes:async()=>[null],write:async(_path,_data,expected)=>{writes.push(expected);},
+    remove:async()=>{},mkdir:async()=>{},rmdir:async()=>{}
+  };
+  await expect(apply(files,state,event,bytes)).rejects.toThrow('workspaceUnavailable');
+  expect(writes).toEqual([]);
+  expect(state.seen[event.id]).toBeUndefined();
+  files.hashes=async paths=>{expect(paths).toEqual(['file']);return [prior];};
+  expect(await apply(files,state,event,bytes)).toBe('updated');
+  expect(writes).toEqual([prior]);
+});

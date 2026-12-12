@@ -25,6 +25,7 @@ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||undefined,args:['--no-sandbox']});
 const tls=!performanceMode&&process.env.TESSERA_TEST_CA?tlsMail(temp,process.env.TESSERA_TEST_CA):null;
 const messages=[];
+let uidValidity='1';
 let cutoff=Infinity;
 let sendFailure;
 let failFetchAfter=Infinity;
@@ -89,7 +90,7 @@ async function device(name,oneShot){
         const boundary=batch.findIndex(message=>message.uid>failFetchAfter);
         if(boundary>=0)batch.length=boundary;
       }
-      return {uidValidity:'1',lastFetchedUid:String(batch.at(-1)?.uid??arg.args.afterUid),
+      return {uidValidity,lastFetchedUid:String(batch.at(-1)?.uid??arg.args.afterUid),
         messages:batch.filter(m=>!m.invalid),
         invalidMessages:batch.filter(m=>m.invalid).map(({uid,source})=>({uid,source}))};
     }
@@ -194,7 +195,7 @@ async function journalSnapshot(page){
           }
           const staged=keys.result.filter(key=>Array.isArray(key)&&key[0].endsWith(':staged-mail'));
           const history=keys.result.flatMap((key,i)=>Array.isArray(key)&&key[0]===prefix+':history'?[[...key,values.result[i]]]:[]);
-          resolve({snapshot,known,history,deltas:deltas.length,
+          resolve({snapshot,known,history,deltas:deltas.length,mapDeltas:deltas.filter(row=>'map' in row).length,
             stagedBodies:staged.filter(key=>key[1]==='body').length,
             stagedSlots:staged.filter(key=>key[1]==='slot').length});
         };
@@ -202,6 +203,107 @@ async function journalSnapshot(page){
       });
     }finally{db.close();}
   });
+}
+
+async function journalReplay(){
+  const sender=await device('replay-sender'),offline=await device('replay-offline');
+  await sender.page.getByRole('button',{name:'Создать ключ'}).click();
+  await offline.page.getByLabel('Ключ пространства').fill(await sender.page.getByLabel('Ключ пространства').inputValue());
+  const name='recreated.txt',path=join(sender.dir,name);
+  const start=messages.length;
+  await writeFile(path,'original');
+  await sync(sender);
+  const original=(await journalSnapshot(sender.page)).known[name].id;
+  await unlink(path);
+  await sync(sender);
+  const deleted=(await journalSnapshot(sender.page)).history.find(([,section,id])=>section==='known'&&id===name)[3];
+  assert.equal(deleted.origin.base,original);
+
+  // The offline peer missed the base. Deliver the deletion first, then
+  // restart with the removal still pending before delivering its base.
+  const [first,removal]=messages.splice(start);
+  const deliver=mail=>messages.push({...mail,uid:messages.length+1});
+  deliver(removal);
+  assert.match(await sync(offline),/Отложено удалений: 1/);
+  assert.equal((await journalSnapshot(offline.page)).snapshot.deferredRemovals[deleted.id].base,original);
+  await offline.page.reload();
+  deliver(first);
+  assert.match(await sync(offline),/Удалено: 1 · Конфликтов: 0$/);
+  assert.deepEqual(await readdir(offline.dir),[]);
+  assert.ok((await journalSnapshot(offline.page)).history.some(([,section,key,value])=>
+    section==='known'&&key===name&&value.id===deleted.id));
+
+  // Keep the unacknowledged encrypted version for late delivery. Replacing
+  // it must persist supersedes on the sender and obsolete on the peer.
+  await sender.page.reload();
+  await writeFile(path,'abandoned');
+  failAfter=0;
+  try{assert.match(await syncStatus(sender),/Обмен не завершён/);}
+  finally{failAfter=Infinity;}
+  const late=interrupted;
+  assert.ok(late);
+  await sender.page.reload();
+  await writeFile(path,'current');
+  assert.match(await sync(sender),/Почта приняла: 1/);
+  const current=(await journalSnapshot(sender.page)).known[name];
+  assert.equal(current.origin.base,deleted.id);
+  const [abandoned]=current.origin.supersedes;
+  await offline.page.reload();
+  // Cross the normal compaction threshold so replay cannot use recent
+  // seen deltas instead of the persistent index.
+  await offline.page.evaluate(async()=>{
+    const db=await new Promise(resolve=>{
+      const req=window.indexedDB.open('workspace-files-v1');
+      req.onsuccess=()=>resolve(req.result);
+    });
+    const tx=db.transaction('sync','readwrite');
+    const store=tx.objectStore('sync');
+    const prefix=store.getKey(window.IDBKeyRange.lowerBound(''));
+    prefix.onsuccess=()=>{
+      for(let i=0;i<1024;i++){
+        const key=crypto.randomUUID();
+        store.put({map:'seen',key,value:true},[prefix.result,'map','seen',key]);
+      }
+    };
+    await new Promise((resolve,reject)=>{tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error);});
+    db.close();
+  });
+  assert.match(await sync(offline),/Обновлено: 1 · Удалено: 0 · Конфликтов: 0$/);
+  const before=await journalSnapshot(offline.page);
+  assert.equal(before.deltas,0);
+  assert.deepEqual(before.snapshot.deferredRemovals,{});
+  assert.equal(before.known[name].id,current.id);
+  const seen=new Set(before.history.filter(([,section])=>section==='seen').flatMap(row=>row[3]));
+  for(const id of [original,deleted.id,current.id])assert.ok(seen.has(id));
+  assert.ok(!seen.has(abandoned));
+  assert.ok(before.history.some(([,section,id,value])=>section==='obsolete'&&id===abandoned&&value.path===name));
+  assert.ok(!before.history.some(([,section,id])=>section==='known'&&id===name));
+
+  deliver(removal);
+  deliver(first);
+  deliver(late);
+  const count=messages.length;
+  const previousValidity=uidValidity;
+  try{
+    uidValidity='2';
+    for(const reset of [true,false]){
+      await offline.page.reload();
+      offline.fetches.length=0;
+      offline.startMetrics();
+      assert.match(await sync(offline),/Почта приняла: 0 · Обновлено: 0 · Удалено: 0 · Конфликтов: 0$/);
+      const {calls}=offline.finishMetrics();
+      assert.deepEqual(offline.fetches,reset?[before.snapshot.cursor,0,count]:[count]);
+      for(const op of ['write','remove','sync_mail_send'])assert.equal(calls[op]??0,0);
+      assert.equal(messages.length,count);
+      assert.deepEqual(await readdir(offline.dir),[name]);
+      assert.equal(await readFile(join(offline.dir,name),'utf8'),'current');
+      const after=await journalSnapshot(offline.page);
+      assert.equal(after.mapDeltas,0);
+      assert.deepEqual(after.known,before.known);
+      assert.deepEqual(after.history,before.history);
+    }
+  }finally{uidValidity=previousValidity;}
+  for(const d of [sender,offline])await d.page.context().close();
 }
 
 async function journalMigration(){
@@ -710,7 +812,11 @@ async function runRegression(){
   console.log('UI sync regression scenarios passed.');
 }
 try{
-  if(process.argv.includes('--journal')){
+  if(process.argv.includes('--journal-replay')){
+    await journalReplay();
+    console.log('Journal replay passed.');
+  }else if(process.argv.includes('--journal')){
+    await journalReplay();
     await journalMigration();
     await journalReceipts();
     await journalRecovery();

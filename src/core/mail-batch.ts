@@ -12,11 +12,7 @@ const encoder=new TextEncoder();
 function serialize(metadata:string,part:number,count:number,body:string,partSize?:number){
   const head=encoder.encode(`{"event":${metadata},"part":${part},"count":${count},"body":"`);
   const tail=partSize===undefined?'"}':`","partSize":${partSize}}`;
-  const result=new Uint8Array(head.length+body.length+tail.length);
-  result.set(head);
-  encoder.encodeInto(body,result.subarray(head.length));
-  encoder.encodeInto(tail,result.subarray(head.length+body.length));
-  return result;
+  return {head,body,tail,length:head.length+body.length+tail.length};
 }
 
 export function mailSize(wireBytes:number){
@@ -43,7 +39,7 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
   const prefix=encoder.encode('{"packets":[');
   const suffix=encoder.encode(']}');
   const overhead=prefix.length+suffix.length-1;
-  type Serialized={bytes:Uint8Array<ArrayBuffer>;receipt:OutgoingPart;prepared?:Uint8Array<ArrayBuffer>};
+  type Serialized={content:ReturnType<typeof serialize>;receipt:OutgoingPart;prepared?:Uint8Array<ArrayBuffer>};
   const layout=(event:string,count:number,partSize:number)=>JSON.stringify([currentMailFormat,event,count,partSize]);
   async function pack(packets:readonly Serialized[],start:number,end:number,length:number){
     if(length>packetLimit)return;
@@ -54,18 +50,19 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
     let offset=prefix.length;
     for(let i=start;i<end;i++){
       if(i!==start)data[offset++]=44;
-      const bytes=packets[i]!.bytes;
-      data.set(bytes,offset);
-      offset+=bytes.length;
+      const content=packets[i]!.content;
+      data.set(content.head,offset);
+      encoder.encodeInto(content.body,data.subarray(offset+content.head.length));
+      encoder.encodeInto(content.tail,data.subarray(offset+content.head.length+content.body.length));
+      offset+=content.length;
     }
     data.set(suffix,offset);
     return preparePacket(data,maxBody);
   }
-  const empty=new Uint8Array();
   let estimate:number|undefined;
   async function sendGrouped(packets:readonly Serialized[]){
     const offsets=[0];
-    for(const packet of packets)offsets.push(offsets.at(-1)!+packet.bytes.length+1);
+    for(const packet of packets)offsets.push(offsets.at(-1)!+packet.content.length+1);
     let start=0;
     while(start<packets.length){
       const size=(end:number)=>overhead+offsets[end]!-offsets[start]!;
@@ -101,9 +98,9 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
       }
       if(!payload)throw Error('packetTooLarge');
       estimate=size(fit);
-      // Probes never revisit the selected range. Only receipts survive the send.
+      // Probes never revisit the selected range. Release the bodies before encryption.
       for(let i=start;i<fit;i++){
-        packets[i]!.bytes=empty;
+        packets[i]!.content.body='';
         delete packets[i]!.prepared;
       }
       const wire=await encryptPacket(key,payload);
@@ -117,7 +114,7 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
   let queueBytes=overhead;
   let preparedBytes=0;
   async function queue(packet:Serialized){
-    const size=packet.bytes.length+1;
+    const size=packet.content.length+1;
     if(queueBytes+size>packetLimit){
       await sendGrouped(queued);
       queued=[];
@@ -136,9 +133,9 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
     const complete={id:event.id,layout:layout(metadata,1,0),part:0};
     if(receipts?.confirmed(complete))continue;
     if(4*Math.ceil(bytes.length/3)+metadataSize+96<=packetLimit){
-      const item:Serialized={bytes:serialize(metadata,0,1,b64(bytes)),receipt:complete};
+      const item:Serialized={content:serialize(metadata,0,1,b64(bytes)),receipt:complete};
       if(!(limit>=mailSizeLimit&&bytes.length<=batchPartSize)){
-        item.prepared=await pack([item],0,1,overhead+item.bytes.length+1);
+        item.prepared=await pack([item],0,1,overhead+item.content.length+1);
       }
       if((limit>=mailSizeLimit&&bytes.length<=batchPartSize)||item.prepared){
         await queue(item);
@@ -155,7 +152,7 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
       const receipt={id:event.id,layout:shape,part};
       if(receipts?.confirmed(receipt))continue;
       const body=b64(bytes.subarray(part*partSize,(part+1)*partSize));
-      await queue({bytes:serialize(metadata,part,count,body,partSize),receipt});
+      await queue({content:serialize(metadata,part,count,body,partSize),receipt});
     }
   }
   await sendGrouped(queued);

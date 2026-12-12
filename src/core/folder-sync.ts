@@ -120,8 +120,11 @@ export async function hasLocalChanges(files:Files,state:Pick<State,'known'|'outg
   return false;
 }
 export async function collect(files:Files,state:State,limit:number,full:boolean,
-  send:(batch:readonly Transfer[])=>Promise<void>,save:()=>Promise<void>) {
+  send:(batch:readonly Transfer[])=>Promise<void>,save:()=>Promise<void>,loadDeleted?:(paths:string[])=>Promise<void>) {
   const {listing,rules,ignore,present,skipped:oversized}=await scan(files,limit);
+  // An absent active path may be a recreation. Restore its exact base
+  // before publish chooses the operation ID and conflict ancestry.
+  if(loadDeleted)await loadDeleted(listing.filter(row=>!state.known[row.path]&&!ignore(row.path)&&safePath(row.path)).map(row=>row.path));
   let skipped=oversized;
   state.outgoing??={};
   const outgoing=state.outgoing;

@@ -1,3 +1,4 @@
+import {loadHistory} from './journal-history';
 import {stagedMail} from './staged-mail';
 import {compactJournal,readLocalJournal,readJournal,trackJournal,type MailFailure} from './workspace-journal';
 import {apply,checkFileBody,type IncomingBody,applyDeferredRemovals,collect,digest,hasLocalChanges,safePath,scan,type Packet} from '../core/folder-sync';
@@ -120,10 +121,12 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
   const db=await openStore();
   const mailCache=prefix+':mail-page:';
   const sessionId=crypto.randomUUID();
+  let journalReady=false;
   try {
     await clearMailCache(db,mailCache);
     const previous=await readJournal(db,prefix);
-    const {state,save}=trackJournal(db,prefix,previous??{device:crypto.randomUUID(),known:{},seen:{},cursor:0,validity:null},!!previous);
+    journalReady=true;
+    const {state,save,resetInvalidMail}=trackJournal(db,prefix,previous??{device:crypto.randomUUID(),known:{},seen:{},cursor:0,validity:null},!!previous);
     state.incomplete??={};
     const incomplete=state.incomplete;
     state.waiting??={};
@@ -160,7 +163,8 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
         }
       });
       sent+=batch.length;
-    },save);
+    },save,paths=>loadHistory(db,prefix,state,[],paths));
+    await loadHistory(db,prefix,state,Object.values(state.deferredRemovals??{}));
     const policy=JSON.stringify([rules,limit]);
     if(state.policy!==policy){state.cursor=0;state.policy=policy;await save();}
     let ignore=initialIgnore;
@@ -210,6 +214,8 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
           continue;
         }
         try{
+          const events=parsed.packets.filter(p=>(p.event.path!=='.tesseraignore')===applying).map(p=>p.event);
+          await loadHistory(db,prefix,state,events);
           for(const packet of parsed.packets)yield {item,packet,format,bytes:parsed.bytes.get(packet)};
         }finally{
           if(applying)decoded.forget(item);
@@ -294,7 +300,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       const page=await fetchWorkspacePage(account,scanned,sessionId);
       if(state.validity!==null&&state.validity!==page.uidValidity){
         scanned=0;cacheStart=0;state.cursor=0;state.validity=page.uidValidity;
-        invalid.clear();decoded.clear();delete state.invalidMail;
+        invalid.clear();decoded.clear();resetInvalidMail();
         await clearMailCache(db,mailCache);await save();continue;
       }
       state.validity=page.uidValidity;
@@ -346,6 +352,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
         if(!saved)throw Error('missingStagedChange');
         const packet=(await stagedMessage(saved,entry.format)).packets.find(candidate=>candidate.event.id===id);
         if(!packet)throw Error('invalidPacket');
+        await loadHistory(db,prefix,state,[packet.event]);
         await receive(saved,packet,entry.format);
         if(!waiting[id])appliedFromQueue=true;
       }
@@ -357,7 +364,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
   }finally{
     await closeMailSession(sessionId).catch(()=>undefined);
     // Committed deltas remain recoverable if optional compaction fails.
-    try{await compactJournal(db,prefix).catch(()=>undefined);}finally{
+    try{if(journalReady)await compactJournal(db,prefix).catch(()=>undefined);}finally{
       try{await clearMailCache(db,mailCache);}finally{db.close();}
     }
   }

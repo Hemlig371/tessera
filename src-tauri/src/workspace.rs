@@ -96,7 +96,10 @@ fn scan_hash(path:&Path,limit:u64)->Result<Option<String>,String>{
     let mut buffer=[0;65536];
     let mut size=0;
     loop{
-        let read=input.read(&mut buffer).map_err(failure)?;
+        let read=match input.read(&mut buffer){
+            Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,
+            result=>result.map_err(failure)?,
+        };
         if read==0{break;}
         size+=read as u64;
         if size>LIMIT{return Err("sizeLimit".into());}
@@ -106,7 +109,7 @@ fn scan_hash(path:&Path,limit:u64)->Result<Option<String>,String>{
 }
 fn check(p:&Path,expected:Option<&str>)->Result<(),String>{
     if !p.try_exists().map_err(failure)? && expected.is_none(){return Ok(())}
-    let hash=format!("{:x}",Sha256::digest(read(p)?));
+    let hash=scan_hash(p,LIMIT)?.ok_or("sizeLimit")?;
     if Some(hash.as_str())!=expected{return Err("workspaceChanged".into())} Ok(())
 }
 fn require_empty_workspace_dir(path:&Path)->Result<(),String>{
@@ -247,7 +250,9 @@ pub async fn workspace_io(app:tauri::AppHandle,op:String,path:String,data:Option
                 let dir=p.parent().ok_or("unsupportedPath")?;
                 fs::create_dir_all(dir).map_err(failure)?;
                 let mut stage=tempfile::Builder::new().prefix(".tessera-stage-").tempfile_in(dir).map_err(failure)?;
-                stage.write_all(&raw).map_err(failure)?;stage.as_file().sync_all().map_err(failure)?;
+                stage.write_all(&raw).map_err(failure)?;
+                drop(raw);
+                stage.as_file().sync_all().map_err(failure)?;
                 check(&p,expected.as_deref())?;
                 let install=||stage.persist_noclobber(&p).map(|_|()).map_err(failure);
                 if expected.is_some(){retain_before_change(&base,&p,|saved|check(saved,expected.as_deref()),install)?;}else{install()?;}

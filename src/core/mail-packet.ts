@@ -85,9 +85,9 @@ export async function openPacket(key: CryptoKey, wire: Uint8Array<ArrayBuffer>, 
   if (wire.length < start + 17 || wire.length > start + limit + 17 ||
       !magic.every((byte, i) => wire[i] === byte)) throw new InvalidMailPacket('Invalid packet');
   const decrypted = new Uint8Array(await crypto.subtle.decrypt({
-    name:'AES-GCM', iv:wire.slice(magic.length,start), additionalData:magic
-  }, key, wire.slice(start)));
-  if (decrypted[0] === 0) return decrypted.slice(1);
+    name:'AES-GCM', iv:wire.subarray(magic.length,start), additionalData:magic
+  }, key, wire.subarray(start)));
+  if (decrypted[0] === 0) return decrypted.subarray(1);
   if (decrypted[0] !== 1) throw new InvalidMailPacket('Invalid compression');
   const reader = new Blob([decrypted.subarray(1)]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
   const parts: Uint8Array[] = [];

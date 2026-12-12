@@ -19,11 +19,26 @@ export type Packet = {event:Operation;part:number;count:number;body:string;partS
 export type Transfer = {event:Operation;bytes:Uint8Array<ArrayBuffer>};
 const batchBudget=22*1024*1024;
 export function b64(bytes:Uint8Array) {
+  const native=(bytes as Uint8Array & {toBase64?:()=>string});
+  if(typeof native.toBase64==='function')return native.toBase64();
   let text='';
   for(let i=0;i<bytes.length;i+=8192) text+=String.fromCharCode(...bytes.subarray(i,i+8192));
   return btoa(text);
 }
-export const un64=(s:string)=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+export function un64(s:string){
+  const native=Uint8Array as typeof Uint8Array & {fromBase64?:(s:string)=>Uint8Array<ArrayBuffer>};
+  if(typeof native.fromBase64==='function'){
+    try{return native.fromBase64(s);}
+    catch(error){
+      // Preserve atob's InvalidCharacterError and legacy acceptance rules.
+      if(!(error instanceof SyntaxError))throw error;
+    }
+  }
+  const text=atob(s);
+  const bytes=new Uint8Array(text.length);
+  for(let i=0;i<text.length;i++)bytes[i]=text.charCodeAt(i);
+  return bytes;
+}
 export async function digest(bytes:Uint8Array<ArrayBuffer>) {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');
 }

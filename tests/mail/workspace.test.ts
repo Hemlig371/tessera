@@ -41,13 +41,21 @@ it('uses the space in the last fragment letter for the next file',async()=>{
   const device=crypto.randomUUID();
   const files=[Uint8Array.from(randomBytes(4_400_000)),new TextEncoder().encode('small file')];
   const batch=await Promise.all(files.map(async (bytes,index)=>({
-    bytes,event:{op:'file' as const,id:crypto.randomUUID(),device,path:'file-'+index,
+    bytes,event:{op:'file' as const,id:crypto.randomUUID(),device,path:'файл-🧩-"'+index,
       base:null,hash:await digest(bytes),time:1,size:bytes.length},
   })));
   const messages:Packet[][]=[];
   await sendBatch(key,batch,async wire=>{
     expect(mailSize(wire.length)).toBeLessThanOrEqual(mailSizeLimit);
-    const {packets}=JSON.parse(new TextDecoder().decode(await openPacket(key,wire))) as {packets:Packet[]};
+    const text=new TextDecoder().decode(await openPacket(key,wire));
+    const {packets}=JSON.parse(text) as {packets:Packet[]};
+    const expected=packets.map(({part,count,partSize,event})=>{
+      const file=batch.find(file=>file.event.id===event.id)!;
+      const size=partSize??file.bytes.length;
+      const body=Buffer.from(file.bytes.subarray(part*size,(part+1)*size)).toString('base64');
+      return {event:file.event,part,count,body,partSize};
+    });
+    expect(text).toBe(JSON.stringify({packets:expected}));
     messages.push(packets);
   });
   expect(messages.map(letter=>letter.map(({count,part})=>({count,part})))).toEqual([

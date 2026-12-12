@@ -7,6 +7,18 @@ export const mailSizeLimit=5*1024*1024;
 const headerAllowance=4096;
 const encoder=new TextEncoder();
 
+// Only the Base64 alphabet goes between the quotes. Keep arbitrary event
+// strings JSON-escaped and avoid building another body-sized JSON string.
+function serialize(metadata:string,part:number,count:number,body:string,partSize?:number){
+  const head=encoder.encode(`{"event":${metadata},"part":${part},"count":${count},"body":"`);
+  const tail=partSize===undefined?'"}':`","partSize":${partSize}}`;
+  const result=new Uint8Array(head.length+body.length+tail.length);
+  result.set(head);
+  encoder.encodeInto(body,result.subarray(head.length));
+  encoder.encodeInto(tail,result.subarray(head.length+body.length));
+  return result;
+}
+
 export function mailSize(wireBytes:number){
   const encoded=4*Math.ceil(wireBytes/3);
   return headerAllowance+encoded+2*Math.ceil(encoded/76);
@@ -49,6 +61,7 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
     data.set(suffix,offset);
     return preparePacket(data,maxBody);
   }
+  const empty=new Uint8Array();
   let estimate:number|undefined;
   async function sendGrouped(packets:readonly Serialized[]){
     const offsets=[0];
@@ -88,7 +101,14 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
       }
       if(!payload)throw Error('packetTooLarge');
       estimate=size(fit);
-      await send(await encryptPacket(key,payload));
+      // Probes never revisit the selected range. Only receipts survive the send.
+      for(let i=start;i<fit;i++){
+        packets[i]!.bytes=empty;
+        delete packets[i]!.prepared;
+      }
+      const wire=await encryptPacket(key,payload);
+      payload=undefined;
+      await send(wire);
       if(receipts)await receipts.confirm(packets.slice(start,fit).map(packet=>packet.receipt));
       start=fit;
     }
@@ -116,8 +136,7 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
     const complete={id:event.id,layout:layout(metadata,1,0),part:0};
     if(receipts?.confirmed(complete))continue;
     if(4*Math.ceil(bytes.length/3)+metadataSize+96<=packetLimit){
-      const whole={event,part:0,count:1,body:b64(bytes)};
-      const item:Serialized={bytes:encoder.encode(JSON.stringify(whole)),receipt:complete};
+      const item:Serialized={bytes:serialize(metadata,0,1,b64(bytes)),receipt:complete};
       if(!(limit>=mailSizeLimit&&bytes.length<=batchPartSize)){
         item.prepared=await pack([item],0,1,overhead+item.bytes.length+1);
       }
@@ -136,7 +155,7 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
       const receipt={id:event.id,layout:shape,part};
       if(receipts?.confirmed(receipt))continue;
       const body=b64(bytes.subarray(part*partSize,(part+1)*partSize));
-      await queue({bytes:encoder.encode(JSON.stringify({event,part,count,body,partSize})),receipt});
+      await queue({bytes:serialize(metadata,part,count,body,partSize),receipt});
     }
   }
   await sendGrouped(queued);

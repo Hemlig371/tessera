@@ -416,7 +416,20 @@ async function journalReceipts(){
     });
     db.close();
   },snapshot);
+  // The retry reads its own authenticated parts. Neither should be copied
+  // into the temporary mailbox page for a second pass.
+  await d.page.evaluate(()=>{
+    window.savedPageUids=[];
+    const put=window.IDBObjectStore.prototype.put;
+    window.IDBObjectStore.prototype.put=function(value,key){
+      if(typeof key==='string'&&key.includes(':mail-page:'))window.savedPageUids.push(value.messages.map(item=>item.uid));
+      return put.apply(this,arguments);
+    };
+  });
   assert.match(await sync(d),/Почта приняла: 1/);
+  const pages=await d.page.evaluate(()=>window.savedPageUids);
+  assert.ok(pages.length>0);
+  assert.ok(pages.flat().every(uid=>uid<=before));
   assert.equal(messages.length,before+2);
   assert.match(await sync(d),/Почта приняла: 0/);
   assert.equal(messages.length,before+2);

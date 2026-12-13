@@ -187,6 +187,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       for(const {uid,source} of page.invalidMessages??[]){
         if(uid<=boundary&&(!source||formats.has(source)))reject(uid,'invalidMessage');
       }
+      const processed=new Set<Item>();
       for(const item of page.messages){
         if(item.uid>boundary)continue;
         const format=formats.get(item.source);
@@ -207,6 +208,12 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
                 :packetBytes(packet,packet.partSize??partSizes[format]);
               if(keepBodies)parsed.bytes.set(packet,bytes);
             }
+            // Only after authentication and validation of every body. The
+            // application pass would skip every operation in this message.
+            if(!applying&&parsed.packets.every(packet=>state.seen[packet.event.id])){
+              processed.add(item);
+              continue;
+            }
             decoded.put(item,format,parsed);
           }
         }catch(error){
@@ -222,6 +229,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
           if(applying)decoded.forget(item);
         }
       }
+      if(processed.size)page.messages=page.messages.filter(item=>!processed.has(item));
     }
     function retireParts(id:string,stagedKeys:string[]){
       for(const transfer of Object.keys(incomplete)){

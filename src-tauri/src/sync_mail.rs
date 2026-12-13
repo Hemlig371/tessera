@@ -22,13 +22,18 @@ fn account(v:&Value,kind:&str)->Result<Account,String>{
     Ok(Account{host:host.into(),port,user:field(v,"user",254)?.into(),password:field(v,"password",1024)?.into()})
 }
 fn quoted(t:&str)->String{format!("\"{}\"",t.replace('\\',"\\\\").replace('"',"\\\""))}
-// Tauri strips the target triple and places the sidecar beside the executable
-// (Contents/MacOS on macOS). Cargo test binaries live one level deeper.
+// Tauri installs the sidecar beside the executable (Contents/MacOS on macOS).
 fn curl_path()->Result<PathBuf,String>{
+    #[cfg(not(test))]
     let exe=std::env::current_exe().map_err(|_|"mailClientUnavailable")?;
+    #[cfg(not(test))]
     let dir=exe.parent().filter(|p|p.is_absolute()).ok_or("mailClientUnavailable")?;
+    // Cargo may launch tests under deps/ or build/<package>/<hash>/out/.
+    // Use the same profile directory as tauri-build for tests only.
     #[cfg(test)]
-    let dir=if dir.ends_with("deps"){dir.parent().ok_or("mailClientUnavailable")?}else{dir};
+    let dir=std::path::Path::new(env!("OUT_DIR")).ancestors()
+        .find(|path|path.ends_with("build")).and_then(|path|path.parent())
+        .filter(|p|p.is_absolute()).ok_or("mailClientUnavailable")?;
     let path=dir.join(if cfg!(windows){"tessera-curl.exe"}else{"tessera-curl"});
     if !path.symlink_metadata().is_ok_and(|m|m.is_file()){
         return Err("mailClientUnavailable".into());

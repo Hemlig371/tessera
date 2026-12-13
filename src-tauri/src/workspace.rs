@@ -190,10 +190,19 @@ fn retain_before_change(base:&Path,path:&Path,discard_if_unchanged:Option<&str>,
     let archive=archive.keep();
     let saved=contents.join(name);
     fs::rename(path,&saved).map_err(failure)?;
+    // The preimage is already hashed by validate. Only rehash if the
+    // metadata changed during installation or timestamps are unavailable.
+    let stamp=||{
+        let m=fs::symlink_metadata(&saved).ok()?;
+        if !m.is_file(){return None;}
+        Some((m.len(),m.modified().ok()?))
+    };
+    let before=discard_if_unchanged.and_then(|_|stamp());
     let outcome=validate(&saved).and_then(|()|change());
     if outcome.is_ok(){
         fs::remove_file(marker).map_err(failure)?;
-        if discard_if_unchanged.is_some() && check(&saved,discard_if_unchanged).is_ok(){
+        if discard_if_unchanged.is_some() &&
+            ((before.is_some() && before==stamp()) || check(&saved,discard_if_unchanged).is_ok()){
             fs::remove_file(&saved).map_err(failure)?;
             fs::remove_dir(&contents).map_err(failure)?;
             return fs::remove_dir(&archive).map_err(failure);

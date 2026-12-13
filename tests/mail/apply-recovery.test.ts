@@ -137,16 +137,6 @@ it('restores a pending deletion before consulting the journal',async()=>{
   expect(state.seen.next).toBeUndefined();
 });
 
-it('recognizes a legacy 1.3.0 intent without moving the old copy',async()=>{
-  const {state,event,files,disk}=await fixture();
-  const copy={id:'legacy',hash:event.hash,modifiedMs:0};
-  const legacy='entry (conflict legacy)';
-  disk.set(legacy,bytes);
-  expect(await reconcile(files,state,{event,copy,copyOnly:true})).toBe(true);
-  expect(state.known[legacy]?.id).toBe(copy.id);
-  expect(disk.get(legacy)).toEqual(bytes);
-});
-
 it('selects the same winner for three sibling revisions in every order',async()=>{
   for(const order of ['abc','acb','bac','bca','cab','cba']){
     const {state,event,files,disk}=await fixture();
@@ -157,54 +147,6 @@ it('selects the same winner for three sibling revisions in every order',async()=
     expect(state.known[path]?.id).toBe('c');
     expect(disk.size).toBe(3);
   }
-});
-
-function* permutations(ids:string):Generator<string>{
-  if(!ids){yield '';return;}
-  for(const id of ids)for(const rest of permutations(ids.replace(id,'')))yield id+rest;
-}
-
-it('converges through gaps, non-monotonic timestamps, deletion and repeated crash recovery',async()=>{
-  for(const order of permutations('abcde')){
-    const {files,event,disk,state}=await fixture();
-    const operations:Record<string,[string,number]>={a:['old',10],b:['a',5],c:['old',8],d:['b',4],e:['d',7]};
-    for(const id of order){
-      const [base,time]=operations[id]!;
-      const body=new TextEncoder().encode(id==='e'?'':id);
-      const change:Operation={...event,id,device:id,time,base,op:id==='e'?'remove':'file',
-        hash:body.length?await digest(body):'',size:body.length};
-      const snapshot=structuredClone(state);
-      let intent:ApplyIntent|undefined;
-      await apply(files,state,change,body,async i=>{intent=structuredClone(i);});
-      if(intent){
-        for(let retry=0;retry<2;retry++){
-          const restored=structuredClone(snapshot);
-          expect(await reconcile(files,restored,intent),order).toBe(true);
-          expect(restored.known[path],order).toEqual(state.known[path]);
-        }
-      }
-      await apply(files,state,change,body);
-      await applyDeferredRemovals(files,state,()=>false,()=>{},async()=>{});
-    }
-    expect(state.known[path]?.id,order).toBe('c');
-    expect(state.known[path]?.missing,order).toBeUndefined();
-    expect(state.known[path]?.others?.map(t=>t.id),order).toEqual(['e']);
-    expect(disk.get(path),order).toEqual(new TextEncoder().encode('c'));
-  }
-});
-
-it('does not replace a working file when the promoted version is unavailable',async()=>{
-  const {files,event,disk,state}=await fixture();
-  const data=new TextEncoder().encode('alternative');
-  const sibling={...event,base:null,time:0,size:data.length,hash:await digest(data)};
-  await apply(files,state,sibling,data);
-  disk.delete(conflictPath(path,sibling.id));
-  const child={...event,id:'backwards',time:-1};
-  expect(await apply(files,state,child,bytes)).toBe('deferred');
-  expect(disk.get(path)).toEqual(bytes);
-  expect(state.seen[child.id]).toBeUndefined();
-  await apply(files,state,child,bytes,undefined,async()=>data);
-  expect(disk.get(path)).toEqual(data);
 });
 
 it('preserves a concurrent file when the other device created a directory',async()=>{
@@ -224,7 +166,7 @@ it('does not replace a nonempty directory even with a newer descendant',async()=
   expect(state.seen[event.id]).toBeUndefined();
 });
 
-it('uses supersedes to remove an abandoned tip even after clocks move backwards',async()=>{
+it('uses supersedes to replace an abandoned send even after clocks move backwards',async()=>{
   const {state,event,files,disk}=await fixture();
   const pending={...event,id:'abandoned',time:99};
   await apply(files,state,pending,bytes);
@@ -234,64 +176,30 @@ it('uses supersedes to remove an abandoned tip even after clocks move backwards'
   expect(disk.size).toBe(1);
 });
 
-it('keeps a shared file available when two initially identical branches diverge',async()=>{
+it('does not reopen a conflict after the user removes its copy',async()=>{
   const {state,event,files,disk}=await fixture();
-  await apply(files,state,{...event,base:null},bytes);
+  const data=new TextEncoder().encode('different');
+  const other={...event,base:null,time:0,size:data.length,hash:await digest(data)};
+  await apply(files,state,other,data);
+  expect(disk.delete(conflictPath(path,other.id))).toBe(true);
+  await apply(files,state,other,data);
+  await apply(files,state,{...other,id:'child',base:'old'},data);
   expect(disk.size).toBe(1);
-  const data=new TextEncoder().encode('change');
-  await apply(files,state,{...event,id:'child',base:event.id,time:4,size:data.length,hash:await digest(data)},data);
-  await apply(files,state,{...event,id:'later',base:'child',time:0,size:data.length,hash:await digest(data)},data);
-  expect(disk.get(path)).toEqual(bytes);
-  expect(state.known[path]?.id).toBe('old');
-});
-
-it('promotes a future sibling after local deletion and eviction of old receipts',async()=>{
-  const {state,event,files,disk}=await fixture();
-  state.known[path]!.modifiedMs=Number.MAX_SAFE_INTEGER;
-  const data=new TextEncoder().encode('future');
-  await apply(files,state,{...event,base:null,time:Number.MAX_SAFE_INTEGER-1,
-    size:data.length,hash:await digest(data)},data);
-  disk.delete(path);
-  const sent:Operation[]=[];
-  await collect(files,state,100,false,async batch=>{sent.push(...batch.map(t=>t.event));},async()=>{});
-  const local=sent[0]!;
-  expect(state.settling?.[path]).toBe(local.id);
-  const restart=structuredClone(state);
-  restart.seen={};
-  await apply(files,restart,local,new Uint8Array(),undefined,undefined,true);
-  expect(restart.known[path]?.id).toBe(event.id);
-  expect(restart.known[path]?.missing).toBeUndefined();
-  expect(restart.settling).toEqual({});
   expect(disk.get(path)).toEqual(data);
 });
 
-it.each([1,2,3])('recovers all conflict paths after interruption at write %i',async stop=>{
-  const {files,event,state,disk}=await fixture();
-  const winner=new TextEncoder().encode('winner');
-  const incoming=new TextEncoder().encode('other branch');
-  const source=conflictPath(path,'winner');
-  disk.set(source,winner);
-  // A migrated tip may outrank the working file without having been installed.
-  state.known[path]!.others=[{id:'winner',source,modifiedMs:9,hash:await digest(winner),dir:false,deleted:false}];
-  const change={...event,base:null,size:incoming.length,hash:await digest(incoming)};
-  const durable=structuredClone(state);
-  let intent:ApplyIntent|undefined;
-  let writes=0;
-  const adapter:Files={...files,write:async(p,b,h)=>{
-    expect(intent?.copies?.map(c=>c.path)).toEqual([conflictPath(path,'old'),conflictPath(path,'next')]);
-    await files.write(p,b,h);
-    if(++writes===stop)throw Error('interrupted');
-  }};
-  await expect(apply(adapter,state,change,incoming,async i=>{intent=structuredClone(i);})).rejects.toThrow('interrupted');
-  const streamed:Files={...files,
-    hashes:async names=>Promise.all(names.map(async name=>digest(await files.read(name)))),
-    read:async()=>{throw Error('unexpected full read during reconciliation');}};
-  expect(await reconcile(streamed,durable,intent!)).toBe(stop===3);
-  expect(!!durable.seen.next).toBe(stop===3);
-  await apply(files,durable,change,incoming);
-  expect(disk.get(path)).toEqual(winner);
-  expect(disk.get(conflictPath(path,'old'))).toEqual(bytes);
-  expect(disk.get(conflictPath(path,'next'))).toEqual(incoming);
-  expect(disk.size).toBe(4);
-  expect(durable.known[path]?.others?.every(t=>!!t.source)).toBe(true);
+it('commits covered receipts only after verifying the final write',async()=>{
+  const {state,event,files}=await fixture();
+  const saved=structuredClone(state);
+  const data=new TextEncoder().encode('final');
+  const last={...event,base:'mid',time:0,size:data.length,hash:await digest(data)};
+  let intent!:ApplyIntent;
+  await apply(files,state,last,data,async value=>{
+    intent=value;
+    await reconcile(files,saved,value);
+    expect(saved.seen.mid).toBeUndefined();
+  },['mid']);
+  await reconcile(files,saved,intent);
+  expect(saved.seen).toMatchObject({mid:true,next:true});
+  expect(saved.known[path]?.id).toBe(last.id);
 });

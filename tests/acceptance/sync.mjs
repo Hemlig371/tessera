@@ -149,7 +149,7 @@ async function device(name,oneShot){
     throw Error('Unknown operation');
   });
   await page.addInitScript(()=>window.__TAURI_INTERNALS__={invoke:(cmd,args)=>window.nativeInvoke(cmd,args)});
-  if(performanceMode||process.argv.includes('--upgrade'))await page.addInitScript(installCounters);
+  if(performanceMode)await page.addInitScript(installCounters);
   await page.goto('http://127.0.0.1:'+server.address().port);
   if(!oneShot){
     await page.getByLabel('Почтовый адрес').fill('test@mail.ru');
@@ -199,8 +199,7 @@ async function journalSnapshot(page){
           }
           const staged=keys.result.filter(key=>Array.isArray(key)&&key[0].endsWith(':staged-mail'));
           const history=keys.result.flatMap((key,i)=>Array.isArray(key)&&key[0]===prefix+':history'?[[...key,values.result[i]]]:[]);
-          const temporaryParents=keys.result.filter(k=>typeof k==='string'&&k.startsWith(prefix+':rebuild:')).length;
-          resolve({snapshot,known,history,temporaryParents,deltas:deltas.length,mapDeltas:deltas.filter(row=>'map' in row).length,
+          resolve({snapshot,known,history,deltas:deltas.length,mapDeltas:deltas.filter(row=>'map' in row).length,
             stagedBodies:staged.filter(key=>key[1]==='body').length,
             stagedSlots:staged.filter(key=>key[1]==='slot').length});
         };
@@ -311,138 +310,6 @@ async function journalReplay(){
   for(const d of [sender,offline])await d.page.context().close();
 }
 
-async function journalMigration(){
-  const d=await device('legacy-journal');
-  const {page,dir}=d;
-  await page.getByRole('button',{name:'Создать ключ'}).click();
-  const paths=['seen.txt','obsolete.txt','fresh.txt'];
-  for(const path of paths)await writeFile(join(dir,path),path);
-  await sync(d);
-  const letters=messages.length;
-  const {snapshot}=await journalSnapshot(page);
-  for(const path of paths)await unlink(join(dir,path));
-  const [seen,obsolete,fresh]=paths.map(path=>snapshot.known[path]);
-  const tombstone={...seen,id:crypto.randomUUID(),deleted:true};
-  // Rewind onto real authenticated mail. The third ID shares a bucket
-  // with an unrelated processed operation and must still be applied.
-  snapshot.cursor=0;
-  snapshot.known={[paths[0]]:tombstone};
-  snapshot.obsolete={[obsolete.id]:{path:paths[1],device:snapshot.device}};
-  const collision=(fresh.id[0]==='0'?'1':'0')+fresh.id.slice(1);
-  snapshot.seen={[collision]:true};
-  for(let i=0;i<400;i++)snapshot.seen[crypto.randomUUID()]=true;
-  await page.evaluate(async({snapshot,id})=>{
-    const db=await new Promise(resolve=>{
-      const req=window.indexedDB.open('workspace-files-v1');
-      req.onsuccess=()=>resolve(req.result);
-    });
-    await new Promise((resolve,reject)=>{
-      const tx=db.transaction('sync','readwrite');
-      const store=tx.objectStore('sync');
-      const first=store.getKey(window.IDBKeyRange.lowerBound(''));
-      first.onsuccess=()=>{
-        const prefix=first.result;
-        store.clear();
-        store.put(snapshot,prefix);
-        store.put({map:'seen',key:id,value:true},[prefix,'map','seen',id]);
-        store.put({map:'invalidMail',key:'42',value:'invalidPacket'},[prefix,'map','invalidMail','42']);
-      };
-      tx.oncomplete=resolve;
-      tx.onabort=()=>reject(tx.error);
-    });
-    db.close();
-    const put=window.IDBObjectStore.prototype.put;
-    window.IDBObjectStore.prototype.put=function(value,key){
-      const req=put.call(this,value,key);
-      if(Array.isArray(key)&&key[1]==='v1'){
-        window.IDBObjectStore.prototype.put=put;
-        this.transaction.abort();
-      }
-      return req;
-    };
-  },{snapshot,id:seen.id});
-  assert.match(await syncStatus(d),/Обмен не завершён/);
-  const failed=await journalSnapshot(page);
-  assert.deepEqual(failed.snapshot,snapshot);
-  assert.equal(failed.deltas,2);
-  assert.equal(failed.history.length,0);
-  assert.equal(messages.length,letters);
-  assert.match(await sync(d),/Почта приняла: 0 · Обновлено: 1/);
-  assert.deepEqual(await readdir(dir),['fresh.txt']);
-  const migrated=await journalSnapshot(page);
-  assert.deepEqual(migrated.snapshot.seen,{});
-  assert.deepEqual(migrated.snapshot.known,{});
-  assert.ok(migrated.history.some(([,section,id,value])=>section==='invalidMail'&&id==='42'&&value==='invalidPacket'));
-  assert.ok(migrated.history.some(([,section,,ids])=>section==='seen'&&ids.includes(seen.id)));
-  await page.reload();
-  await writeFile(join(dir,'seen.txt'),'recreated');
-  assert.match(await sync(d),/Почта приняла: 1/);
-  const recreated=await journalSnapshot(page);
-  assert.equal(recreated.known['seen.txt'].origin.base,tombstone.id);
-  assert.ok(!recreated.history.some(([,section,id])=>section==='known'&&id==='seen.txt'));
-  assert.equal(messages.length,letters+1);
-  await page.context().close();
-}
-
-async function journalReceipts(){
-  const d=await device('legacy-receipts');
-  await d.page.getByRole('button',{name:'Создать ключ'}).click();
-  await writeFile(join(d.dir,'multipart.bin'),randomBytes(4400000));
-  const before=messages.length;
-  failAfter=1;
-  try{assert.match(await syncStatus(d),/Обмен не завершён/);}
-  finally{failAfter=Infinity;}
-  assert.equal(messages.length,before+1);
-  // A crash before the first compaction leaves only a header and deltas.
-  const {snapshot}=await journalSnapshot(d.page);
-  assert.equal(Object.keys(snapshot.sentParts).length,1);
-  await d.page.evaluate(async snapshot=>{
-    const db=await new Promise(resolve=>{
-      const req=window.indexedDB.open('workspace-files-v1');
-      req.onsuccess=()=>resolve(req.result);
-    });
-    await new Promise((resolve,reject)=>{
-      const tx=db.transaction('sync','readwrite');
-      const store=tx.objectStore('sync');
-      const first=store.getKey(window.IDBKeyRange.lowerBound(''));
-      first.onsuccess=()=>{
-        const prefix=first.result;
-        store.clear();
-        const {device,cursor,validity,headerScan}=snapshot;
-        store.put({head:{device,cursor,validity,headerScan}},[prefix,'head']);
-        for(const map of ['outgoing','sentParts']){
-          for(const [key,value] of Object.entries(snapshot[map])){
-            store.put({map,key,value},[prefix,'map',map,key]);
-          }
-        }
-      };
-      tx.oncomplete=resolve;
-      tx.onabort=()=>reject(tx.error);
-    });
-    db.close();
-  },snapshot);
-  // The retry reads its own authenticated parts. Neither should be copied
-  // into the temporary mailbox page for a second pass.
-  await d.page.evaluate(()=>{
-    window.savedPageUids=[];
-    const put=window.IDBObjectStore.prototype.put;
-    window.IDBObjectStore.prototype.put=function(value,key){
-      if(typeof key==='string'&&key.includes(':mail-page:'))window.savedPageUids.push(value.messages.map(item=>item.uid));
-      return put.apply(this,arguments);
-    };
-  });
-  assert.match(await sync(d),/Почта приняла: 1/);
-  const pages=await d.page.evaluate(()=>window.savedPageUids);
-  assert.ok(pages.length>0);
-  assert.ok(pages.flat().every(uid=>uid<=before));
-  assert.equal(messages.length,before+2);
-  assert.match(await sync(d),/Почта приняла: 0/);
-  assert.equal(messages.length,before+2);
-  await d.page.context().close();
-}
-
-// Interrupt the bridge after a real mutation, before its caller can save.
-// A second failure can abort the receipt during startup reconciliation.
 async function interruptApply(d,number=1){
   const {page}=d;
   await page.evaluate(n=>{
@@ -757,23 +624,27 @@ async function runRegression(){
 
     const raw=Buffer.from(key.split(':').at(-1),'base64');
     const fingerprint=createHash('sha256').update(raw).digest('hex');
-    const legacyKey=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt']);
-    async function inject(path,{format=2,op='file',base=null,data=Buffer.from('original format')}={}){
-      const hash=format===2?fingerprint:createHash('sha256').update('tessera-batch-v3:'+fingerprint).digest('hex');
+    const packetKey=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt']);
+    async function inject(path,{op='file',base=null,data=Buffer.from('original format')}={}){
+      const format=5;
+      const hash=createHash('sha256').update('tessera-batch-v5:'+fingerprint).digest('hex');
       const source=hash.slice(0,32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,'$1-$2-$3-$4-$5');
       const event={op,id:crypto.randomUUID(),device:crypto.randomUUID(),path,base,
         hash:op==='file'?createHash('sha256').update(data).digest('hex'):'',time:Date.now(),size:data.length};
       const header=Buffer.from('TESSERA'+format),iv=randomBytes(12);
       const packet={event,part:0,count:1,body:data.toString('base64')};
-      const body=Buffer.concat([Buffer.of(0),Buffer.from(JSON.stringify(format===2?packet:{packets:[packet]}))]);
-      const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:header},legacyKey,body);
+      const body=Buffer.concat([Buffer.of(0),Buffer.from(JSON.stringify({packets:[packet]}))]);
+      const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:header},packetKey,body);
       const payload=Buffer.concat([header,iv,Buffer.from(ciphertext)]).toString('base64');
       messages.push({uid:messages.length+1,source,payload});
       return event.id;
     }
-    for(const format of [2,3])await inject('legacy-'+format+'.txt',{format});
+    let base=null;
+    for(let i=0;i<20;i++)base=await inject('chain.txt',{base,data:Buffer.from(String(i))});
+    right.startMetrics();
     await sync(right);
-    for(const format of [2,3])assert.equal(await readFile(join(right.dir,'legacy-'+format+'.txt'),'utf8'),'original format');
+    assert.equal(right.finishMetrics().calls.write,1);
+    assert.equal(await readFile(join(right.dir,'chain.txt'),'utf8'),'19');
     const sharedData=Buffer.alloc(1025,65);
     const sharedHash=createHash('sha256').update('tessera-batch-v5:'+fingerprint).digest('hex');
     const sharedSource=sharedHash.slice(0,32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,'$1-$2-$3-$4-$5');
@@ -787,7 +658,7 @@ async function runRegression(){
       const packets=sharedEvents.map(event=>({event,part,count:2,partSize:1024,
         body:sharedData.subarray(part*1024,(part+1)*1024).toString('base64')}));
       const payload=Buffer.concat([Buffer.of(0),Buffer.from(JSON.stringify({packets}))]);
-      const sealed=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:header},legacyKey,payload);
+      const sealed=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:header},packetKey,payload);
       messages.push({uid:messages.length+1,source:sharedSource,payload:Buffer.concat([header,iv,Buffer.from(sealed)]).toString('base64')});
     }
     await injectShared(0);
@@ -925,140 +796,13 @@ async function runRegression(){
   if(!tls){
     messages.length=0;
     await journalReplay();
-    await journalMigration();
-    await journalReceipts();
     await journalRecovery();
     await applyRecovery();
   }
   console.log('UI sync regression scenarios passed.');
 }
-async function upgrade(){
-  const reset=process.argv.includes('--change-validity');
-  const legacy=process.env.TESSERA_LEGACY_DIST;
-  assert.ok(legacy,'Set TESSERA_LEGACY_DIST to a built 1.3.0 dist directory');
-  async function old(name){
-    const d=await device(name);
-    await d.page.route('**/*',route=>{
-      const path=new URL(route.request().url()).pathname;
-      return route.fulfill({path:join(legacy,path==='/'?'index.html':path)});
-    });
-    await d.page.reload();
-    await d.page.getByLabel('Почтовый адрес').fill('test@mail.ru');
-    await d.page.getByLabel('Пароль приложения').fill('local-test-only');
-    return d;
-  }
-  const a=await old('legacy'),b=await old('upgraded');
-  await a.page.getByRole('button',{name:'Создать ключ'}).click();
-  const key=await a.page.getByLabel('Ключ пространства').inputValue();
-  await b.page.getByLabel('Ключ пространства').fill(key);
-  for(let i=0;i<18;i++){
-    await writeFile(join(a.dir,'note'),String(i));
-    await sync(a);
-  }
-  await sync(b);
-  const edit=async(d,value,time)=>{
-    await writeFile(join(d.dir,'note'),value);
-    await utimes(join(d.dir,'note'),time,time);
-    await sync(d);
-  };
-  await edit(a,'branch',800);
-  await edit(b,'winner',1000);
-  const conflict=(await readdir(b.dir)).find(p=>p.includes('(conflict '));
-  assert.ok(conflict);
-  const before=await journalSnapshot(b.page);
-  const count=messages.length;
-  await b.page.unrouteAll();
-  await b.page.reload();
-  await b.page.getByRole('heading',{name:'Рабочая папка'}).waitFor();
-  b.fetches.length=0;
-  failFetchAfter=16;
-  b.startMetrics();
-  await b.page.evaluate(()=>{window.syncPerformance={};});
-  const counters=()=>b.page.evaluate(()=>window.syncPerformance);
-  const start=globalThis.performance.now();
-  assert.match(await syncStatus(b),/Почтовый сервер не ответил вовремя/);
-  const partial=globalThis.performance.now()-start;
-  assert.deepEqual(b.fetches,[0,16]);
-  const first=await counters();
-  const partialIndex=(await journalSnapshot(b.page)).temporaryParents;
-  assert.ok(partialIndex>0);
-  failFetchAfter=Infinity;
-  if(reset){
-    uidValidity='2';
-    const branch=messages[18];
-    messages[18]={...messages[19],uid:19};
-    messages[19]={...branch,uid:20};
-  }
-  await b.page.reload();
-  await b.page.getByRole('heading',{name:'Рабочая папка'}).waitFor();
-  await b.page.evaluate(()=>{window.syncPerformance={};});
-  const resume=globalThis.performance.now();
-  await sync(b);
-  const elapsed=partial+globalThis.performance.now()-resume;
-  assert.deepEqual(b.fetches,reset?[0,16,16,0,16,count]:[0,16,16,count]);
-  const metrics=b.finishMetrics();
-  const second=await counters();
-  assert.equal(first.decrypt.calls+second.decrypt.calls,reset?16+count:count);
-  for(const name of ['write','remove','mkdir','rmdir','sync_mail_send'])assert.equal(metrics.calls[name]??0,0);
-  assert.equal(messages.length,count);
-  const after=await journalSnapshot(b.page);
-  assert.equal(after.temporaryParents,0);
-  assert.equal(after.known.note.id,before.known.note.id);
-  const extraBytes=Buffer.byteLength(JSON.stringify(after.known))-Buffer.byteLength(JSON.stringify(before.known));
-  assert.equal(await readFile(join(b.dir,conflict),'utf8'),'branch');
-  b.fetches.length=0;
-  await b.page.evaluate(()=>{window.syncPerformance={};});
-  const idle=globalThis.performance.now();
-  await sync(b);
-  console.log(JSON.stringify({letters:count,partialIndex,extraBytes,elapsed,idle:globalThis.performance.now()-idle,metrics,first,second,quiet:await counters(),
-    payloadChars:messages.reduce((n,m)=>n+m.payload.length,0)}));
-  assert.deepEqual(b.fetches,[count]);
-  // A user can edit a legacy copy. Fetch only the exact authenticated
-  // revision and never overwrite that user's changes.
-  await writeFile(join(b.dir,conflict),'private');
-  b.fetches.length=0;
-  const offset=reset?19:18;
-  assert.deepEqual(after.known.note.others[0].mail,{validity:uidValidity,uids:[offset+1]});
-  const saved=messages[offset];
-  messages[offset]={...saved,invalid:true};
-  await writeFile(join(b.dir,'note'),'backwards');
-  await utimes(join(b.dir,'note'),500,500);
-  assert.match(await sync(b),/Отложено изменений: 1/);
-  assert.equal(await readFile(join(b.dir,'note'),'utf8'),'backwards');
-  assert.equal(b.fetches.filter(uid=>uid===offset).length,1);
-  if(reset){
-    // A damaged historical letter must not block other paths. A valid
-    // redelivery can repair its pointer even after rebuilding has finished.
-    messages[offset]={...saved,payload:'AAAA'};
-    const prior=messages.length;
-    await writeFile(join(b.dir,'independent.txt'),'independent');
-    assert.match(await sync(b),/Отложено изменений: 1/);
-    assert.equal(await readFile(join(b.dir,'note'),'utf8'),'backwards');
-    assert.equal(messages.length,prior+1);
-    messages.push({...saved,uid:messages.length+1});
-  }else messages[offset]=saved;
-  const sent=messages.length;
-  await b.page.reload();
-  await sync(b);
-  assert.equal(messages.length,sent);
-  assert.equal(await readFile(join(b.dir,'note'),'utf8'),'branch');
-  assert.equal(await readFile(join(b.dir,conflict),'utf8'),'private');
-  await writeFile(join(b.dir,'new.txt'),'new client');
-  await sync(b);
-  await sync(a);
-  assert.equal(await readFile(join(a.dir,'new.txt'),'utf8'),'new client');
-  if(reset)assert.equal(await readFile(join(a.dir,'independent.txt'),'utf8'),'independent');
-  await writeFile(join(a.dir,'old.txt'),'old client');
-  await sync(a);
-  await sync(b);
-  assert.equal(await readFile(join(b.dir,'old.txt'),'utf8'),'old client');
-}
-
 try{
-  if(process.argv.includes('--upgrade')){
-    await upgrade();
-    console.log('Mixed-version upgrade passed.');
-  }else if(process.argv.includes('--apply-recovery')){
+  if(process.argv.includes('--apply-recovery')){
     await applyRecovery();
     console.log('Incoming apply recovery passed.');
   }else if(process.argv.includes('--journal-replay')){
@@ -1066,10 +810,8 @@ try{
     console.log('Journal replay passed.');
   }else if(process.argv.includes('--journal')){
     await journalReplay();
-    await journalMigration();
-    await journalReceipts();
     await journalRecovery();
-    console.log('Journal migration and recovery passed.');
+    console.log('Journal replay and recovery passed.');
   }else if(performanceMode){
     await runSyncPerformance({
       device,syncStatus,messages,

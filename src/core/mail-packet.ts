@@ -1,11 +1,9 @@
 // Only ciphertext and a protocol prefix leave this module for the mail transport.
 const encoder = new TextEncoder();
 const ivSize = 12;
-export const mailFormats = [2,3,4,5] as const;
-export type MailFormat = typeof mailFormats[number];
-export const currentMailFormat = 5;
-const limits = {2:512*1024,3:4*1024*1024,4:7*1024*1024,5:32*1024*1024};
-export const packetLimit = limits[currentMailFormat];
+export const currentMailFormat=5;
+export type MailFormat=typeof currentMailFormat;
+export const packetLimit=32*1024*1024;
 export class InvalidMailPacket extends Error {}
 
 export async function importWorkspaceKey(raw: Uint8Array<ArrayBuffer>) {
@@ -101,7 +99,7 @@ export async function encryptPacket(key: CryptoKey, payload: Uint8Array<ArrayBuf
 }
 
 export async function openPacket(key: CryptoKey, wire: Uint8Array<ArrayBuffer>, format:MailFormat=currentMailFormat): Promise<Uint8Array<ArrayBuffer>> {
-  const limit = limits[format];
+  const limit = packetLimit;
   const magic = encoder.encode('TESSERA'+format);
   const start = magic.length + ivSize;
   if (wire.length < start + 17 || wire.length > start + limit + 17 ||

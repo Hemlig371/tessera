@@ -1,14 +1,13 @@
-import {checkpoint} from './causal-history';
-import {clearFailures,marker,saveHistory,saveSeen,splitSnapshot} from './journal-history';
+import {clearFailures,saveHistory,saveSeen} from './journal-history';
 import type {ApplyIntent,State} from '../core/folder-sync';
 import type {MailFormat} from '../core/mail-packet';
 
 export type MailFailure='invalidMessage'|'invalidPacket';
-export type Journal=State & {rebuilt?:true|number;pendingApply?:ApplyIntent;cursor:number;validity:string|null;policy?:string;headerScan?:boolean;incomplete?:Record<string,number[]>;
+export type Journal=State & {pendingApply?:ApplyIntent;cursor:number;validity:string|null;policy?:string;incomplete?:Record<string,number[]>;
   waiting?:Record<string,{format:MailFormat;path:string;size:number}>;
   obsolete?:Record<string,{path:string;device?:string}>;invalidMail?:Record<number,MailFailure>};
 
-const maps=['settling','known','seen','sentParts','outgoing','deferredRemovals','incomplete','waiting','obsolete','invalidMail'] as const;
+const maps=['known','seen','sentParts','outgoing','deferredRemovals','incomplete','waiting','obsolete','invalidMail'] as const;
 type MapName=typeof maps[number];
 type Row={map:MapName;key:string;value:unknown}|{head:Omit<Journal,MapName>}|{intent:ApplyIntent|undefined};
 type JournalMap=Record<string,unknown>;
@@ -42,38 +41,18 @@ function read(tx:IDBTransaction,prefix:string,ready:(state:Journal|undefined)=>v
   };
 }
 
-// A missing marker can mean a legacy snapshot, only committed deltas,
-// or an entirely new workspace. Recheck under the writer lock on upgrade.
-function openJournal(db:IDBDatabase,prefix:string,upgrade:boolean,local:boolean):Promise<Journal|undefined>{
+export function readJournal(db:IDBDatabase,prefix:string,local=false):Promise<Journal|undefined>{
   return new Promise((resolve,reject)=>{
-    const tx=db.transaction('sync',upgrade?'readwrite':'readonly');
-    const store=tx.objectStore('sync');
-    const ready=store.getKey(marker(prefix));
+    const tx=db.transaction('sync','readonly');
     let state:Journal|undefined;
-    ready.onsuccess=()=>{
-      if(!upgrade&&ready.result===undefined)return;
-      read(tx,prefix,result=>{
-        state=result;
-        if(ready.result!==undefined)return;
-        if(!result){store.put(true,marker(prefix));return;}
-        splitSnapshot(store,prefix,result,()=>{
-          store.put(result,prefix);
-          store.delete(rows(prefix));
-          store.put(true,marker(prefix));
-        });
-      },local&&!upgrade);
-    };
-    tx.oncomplete=()=>resolve(!upgrade&&ready.result===undefined?openJournal(db,prefix,true,local):state);
+    read(tx,prefix,result=>{state=result;},local);
+    tx.oncomplete=()=>resolve(state);
     tx.onabort=()=>reject(tx.error??Error('journalAborted'));
   });
 }
 
-export function readJournal(db:IDBDatabase,prefix:string){
-  return openJournal(db,prefix,false,false);
-}
-
 export async function readLocalJournal(db:IDBDatabase,prefix:string):Promise<Pick<State,'known'|'outgoing'>>{
-  const state=await openJournal(db,prefix,false,true);
+  const state=await readJournal(db,prefix,true);
   return {known:state?.known??{},outgoing:state?.outgoing};
 }
 
@@ -123,7 +102,6 @@ export function trackJournal(db:IDBDatabase,prefix:string,initial:Journal,hasSna
       }
     });
   }
-  const knownEntries=initial.known;
   for(const name of maps){
     const map=table(initial,name);
     if(map)Reflect.set(initial,name,wrap(name,map));
@@ -143,8 +121,8 @@ export function trackJournal(db:IDBDatabase,prefix:string,initial:Journal,hasSna
     }
   });
   function metadata(){
-    const {device,cursor,validity,policy,headerScan}=state;
-    return {device,cursor,validity,policy,headerScan,rebuilt:state.rebuilt};
+    const {device,cursor,validity,policy}=state;
+    return {device,cursor,validity,policy};
   }
   let resetFailures=false;
   function resetInvalidMail(){
@@ -154,7 +132,7 @@ export function trackJournal(db:IDBDatabase,prefix:string,initial:Journal,hasSna
   }
   let savedIntent=state.pendingApply;
   let savedHead=hasSnapshot?JSON.stringify(metadata()):undefined;
-  async function save(parents?:Set<string>|null){
+  async function save(){
     const head=metadata();
     const signature=JSON.stringify(head);
     const intent=state.pendingApply;
@@ -168,7 +146,6 @@ export function trackJournal(db:IDBDatabase,prefix:string,initial:Journal,hasSna
       try{enqueue(store);}catch(error){tx.abort();reject(error);}
     });
     function enqueue(store:IDBObjectStore){
-      if(parents!==undefined)checkpoint(store,prefix,parents);
       // Overwrite a single delta without rewriting the full ignore policy.
       // An explicit empty delta also clears intents in compacted snapshots.
       if(intent!==savedIntent)store.put({intent},[prefix,'intent']);
@@ -192,12 +169,6 @@ export function trackJournal(db:IDBDatabase,prefix:string,initial:Journal,hasSna
           }
           store.put({map,key,value},[prefix,'map',map,key]);
         }
-      }
-    }
-    if(parents){
-      // Release tombstones hydrated for this page without emitting deletes.
-      for(const path of dirty.get('known')??[]){
-        if(knownEntries[path]?.deleted)delete knownEntries[path];
       }
     }
     savedIntent=intent;

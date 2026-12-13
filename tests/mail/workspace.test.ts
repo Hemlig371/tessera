@@ -1,5 +1,5 @@
 import {randomBytes} from 'node:crypto';
-import {gzipSync,gunzipSync} from 'node:zlib';
+import {gunzipSync} from 'node:zlib';
 import {expect,it,vi} from 'vitest';
 import {importWorkspaceKey,openPacket,preparePacket,prepareSegments,sealPacket} from '../../src/core/mail-packet';
 import {mailAccount} from '../../src/core/mail-account';
@@ -76,18 +76,6 @@ it('keeps the existing encrypted envelope and raw and gzip payloads',async()=>{
     const restored=flag?gunzipSync(payload.subarray(1)):payload.subarray(1);
     expect(Uint8Array.from(restored)).toEqual(bytes);
   }
-});
-
-it.each([2,3,4,5] as const)('opens legacy format %i envelopes',async format=>{
-  const key=await importWorkspaceKey(crypto.getRandomValues(new Uint8Array(32)));
-  const bytes=new TextEncoder().encode('old reader fixture');
-  const magic=new TextEncoder().encode('TESSERA'+format);
-  const iv=crypto.getRandomValues(new Uint8Array(12));
-  const compressed=gzipSync(bytes);
-  const payload=Uint8Array.of(1,...compressed);
-  const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:magic},key,payload);
-  const wire=Uint8Array.of(...magic,...iv,...new Uint8Array(ciphertext));
-  expect(await openPacket(key,wire,format)).toEqual(bytes);
 });
 
 it('stops feeding gzip once the MIME body budget is exceeded',async()=>{

@@ -43,27 +43,6 @@ it('preserves all multipart metadata when a different device resends a revision'
   expect(sent).toEqual([incoming,incoming]);
 });
 
-it('allocates a new revision when the old journal lacks the original metadata',async()=>{
-  const bytes=new TextEncoder().encode('saved version');
-  const path='note.md';
-  const hash=await digest(bytes);
-  const id=crypto.randomUUID();
-  const files:Files={
-    list:async()=>[{path,size:bytes.length,time:30,dir:false}],
-    kind:async()=>null,read:async()=>bytes,write:async()=>{},remove:async()=>{},mkdir:async()=>{},rmdir:async()=>{}
-  };
-  const state:State={device:crypto.randomUUID(),known:{[path]:{id,hash,modifiedMs:10,dir:false,deleted:false}},seen:{}};
-  const sent:Operation[]=[];
-  const send=async(batch:readonly Transfer[])=>{sent.push(...batch.map(({event})=>event));};
-  const persist=async()=>{};
-  await collect(files,state,100,true,send,persist);
-  await collect(files,state,100,true,send,persist);
-  expect(sent).toHaveLength(2);
-  expect(sent[0]).not.toMatchObject({id});
-  expect(sent[0]).toMatchObject({base:id});
-  expect(sent[1]).toEqual(sent[0]);
-});
-
 it('cancels an interrupted edit even when the file was reverted byte for byte',async()=>{
   const original=new TextEncoder().encode('original');
   const edited=new TextEncoder().encode('edited during interrupted sync');

@@ -119,6 +119,7 @@ async function device(name,oneShot){
       await walk(arg.path?arg.path+'/':'');
       return rows;
     }
+    case 'conflictHash': return createHash('sha256').update(await readFile(path)).digest('hex');
     case 'hashes': {
       const {paths,limit}=JSON.parse(arg.data);
       const hashes=[];
@@ -932,6 +933,7 @@ async function runRegression(){
   console.log('UI sync regression scenarios passed.');
 }
 async function upgrade(){
+  const reset=process.argv.includes('--change-validity');
   const legacy=process.env.TESSERA_LEGACY_DIST;
   assert.ok(legacy,'Set TESSERA_LEGACY_DIST to a built 1.3.0 dist directory');
   async function old(name){
@@ -981,16 +983,22 @@ async function upgrade(){
   const partialIndex=(await journalSnapshot(b.page)).temporaryParents;
   assert.ok(partialIndex>0);
   failFetchAfter=Infinity;
+  if(reset){
+    uidValidity='2';
+    const branch=messages[18];
+    messages[18]={...messages[19],uid:19};
+    messages[19]={...branch,uid:20};
+  }
   await b.page.reload();
   await b.page.getByRole('heading',{name:'Рабочая папка'}).waitFor();
   await b.page.evaluate(()=>{window.syncPerformance={};});
   const resume=globalThis.performance.now();
   await sync(b);
   const elapsed=partial+globalThis.performance.now()-resume;
-  assert.deepEqual(b.fetches,[0,16,16,count]);
+  assert.deepEqual(b.fetches,reset?[0,16,16,0,16,count]:[0,16,16,count]);
   const metrics=b.finishMetrics();
   const second=await counters();
-  assert.equal(first.decrypt.calls+second.decrypt.calls,count);
+  assert.equal(first.decrypt.calls+second.decrypt.calls,reset?16+count:count);
   for(const name of ['write','remove','mkdir','rmdir','sync_mail_send'])assert.equal(metrics.calls[name]??0,0);
   assert.equal(messages.length,count);
   const after=await journalSnapshot(b.page);
@@ -1009,14 +1017,26 @@ async function upgrade(){
   // revision and never overwrite that user's changes.
   await writeFile(join(b.dir,conflict),'private');
   b.fetches.length=0;
-  const saved=messages[18];
-  messages[18]={...saved,invalid:true};
+  const offset=reset?19:18;
+  assert.deepEqual(after.known.note.others[0].mail,{validity:uidValidity,uids:[offset+1]});
+  const saved=messages[offset];
+  messages[offset]={...saved,invalid:true};
   await writeFile(join(b.dir,'note'),'backwards');
   await utimes(join(b.dir,'note'),500,500);
-  assert.match(await syncStatus(b),/Обмен не завершён/);
+  assert.match(await sync(b),/Отложено изменений: 1/);
   assert.equal(await readFile(join(b.dir,'note'),'utf8'),'backwards');
-  assert.equal(b.fetches[0],18);
-  messages[18]=saved;
+  assert.equal(b.fetches.filter(uid=>uid===offset).length,1);
+  if(reset){
+    // A damaged historical letter must not block other paths. A valid
+    // redelivery can repair its pointer even after rebuilding has finished.
+    messages[offset]={...saved,payload:'AAAA'};
+    const prior=messages.length;
+    await writeFile(join(b.dir,'independent.txt'),'independent');
+    assert.match(await sync(b),/Отложено изменений: 1/);
+    assert.equal(await readFile(join(b.dir,'note'),'utf8'),'backwards');
+    assert.equal(messages.length,prior+1);
+    messages.push({...saved,uid:messages.length+1});
+  }else messages[offset]=saved;
   const sent=messages.length;
   await b.page.reload();
   await sync(b);
@@ -1027,6 +1047,7 @@ async function upgrade(){
   await sync(b);
   await sync(a);
   assert.equal(await readFile(join(a.dir,'new.txt'),'utf8'),'new client');
+  if(reset)assert.equal(await readFile(join(a.dir,'independent.txt'),'utf8'),'independent');
   await writeFile(join(a.dir,'old.txt'),'old client');
   await sync(a);
   await sync(b);

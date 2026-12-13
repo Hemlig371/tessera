@@ -200,7 +200,7 @@ it('does not replace a working file when the promoted version is unavailable',as
   await apply(files,state,sibling,data);
   disk.delete(conflictPath(path,sibling.id));
   const child={...event,id:'backwards',time:-1};
-  await expect(apply(files,state,child,bytes)).rejects.toThrow('missingStagedChange');
+  expect(await apply(files,state,child,bytes)).toBe('deferred');
   expect(disk.get(path)).toEqual(bytes);
   expect(state.seen[child.id]).toBeUndefined();
   await apply(files,state,child,bytes,undefined,async()=>data);
@@ -263,4 +263,35 @@ it('promotes a future sibling after local deletion and eviction of old receipts'
   expect(restart.known[path]?.missing).toBeUndefined();
   expect(restart.settling).toEqual({});
   expect(disk.get(path)).toEqual(data);
+});
+
+it.each([1,2,3])('recovers all conflict paths after interruption at write %i',async stop=>{
+  const {files,event,state,disk}=await fixture();
+  const winner=new TextEncoder().encode('winner');
+  const incoming=new TextEncoder().encode('other branch');
+  const source=conflictPath(path,'winner');
+  disk.set(source,winner);
+  // A migrated tip may outrank the working file without having been installed.
+  state.known[path]!.others=[{id:'winner',source,modifiedMs:9,hash:await digest(winner),dir:false,deleted:false}];
+  const change={...event,base:null,size:incoming.length,hash:await digest(incoming)};
+  const durable=structuredClone(state);
+  let intent:ApplyIntent|undefined;
+  let writes=0;
+  const adapter:Files={...files,write:async(p,b,h)=>{
+    expect(intent?.copies?.map(c=>c.path)).toEqual([conflictPath(path,'old'),conflictPath(path,'next')]);
+    await files.write(p,b,h);
+    if(++writes===stop)throw Error('interrupted');
+  }};
+  await expect(apply(adapter,state,change,incoming,async i=>{intent=structuredClone(i);})).rejects.toThrow('interrupted');
+  const streamed:Files={...files,
+    hashes:async names=>Promise.all(names.map(async name=>digest(await files.read(name)))),
+    read:async()=>{throw Error('unexpected full read during reconciliation');}};
+  expect(await reconcile(streamed,durable,intent!)).toBe(stop===3);
+  expect(!!durable.seen.next).toBe(stop===3);
+  await apply(files,durable,change,incoming);
+  expect(disk.get(path)).toEqual(winner);
+  expect(disk.get(conflictPath(path,'old'))).toEqual(bytes);
+  expect(disk.get(conflictPath(path,'next'))).toEqual(incoming);
+  expect(disk.size).toBe(4);
+  expect(durable.known[path]?.others?.every(t=>!!t.source)).toBe(true);
 });

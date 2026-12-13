@@ -45,7 +45,7 @@ export function advance(prev:Known|undefined,e:Operation,seen:State['seen']){
   if(!tips.length)throw Error('invalidPacket');
   const winner=tips.reduce((a,b)=>newer(a,b)?a:b);
   const next:Known={...winner};
-  const others=tips.filter(t=>t!==winner);
+  const others=tips.filter(t=>t!==winner).map(t=>({...t}));
   if(others.length)next.others=others;
   if(missing.size)next.missing=[...missing];
   return {next,ancestor};

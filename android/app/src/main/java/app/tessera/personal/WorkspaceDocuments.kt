@@ -156,7 +156,7 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
         }
         val names=if(path.startsWith(".tessera-trash/")){
             val name=parts(path.substringAfter('/')).single()
-            require(name.contains(" (conflict ") && expected==null && op in listOf("kind","read","write"))
+            require(name.contains(" (conflict ") && expected==null && op in listOf("kind","read","write","conflictHash"))
             listOf(".tessera-trash",name)
         }else parts(path)
         if(op=="kind"){
@@ -173,6 +173,7 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
         val name=names.last()
         val parent=descend(names.dropLast(1),op=="write")
         val old=children(parent).singleOrNull { it.name==name }
+        if(op=="conflictHash" && names.first()==".tessera-trash")return hash(requireNotNull(old).uri)
         if(op=="read")return Base64.encodeToString(bytes(requireNotNull(old).uri),Base64.NO_WRAP)
         val suffix=UUID.randomUUID().toString()
         val backup=".tessera-recovery-$suffix-${name.take(32)}"

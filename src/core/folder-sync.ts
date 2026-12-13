@@ -227,44 +227,46 @@ export type IncomingBody=Uint8Array<ArrayBuffer>|CheckedFile;
 // Verification needs the digest only. Keep the read fallback for adapters
 // without the native streaming scan and fail closed on malformed replies.
 async function existingHash(files:Files,path:string){
-  if(!files.hashes||path.startsWith('.tessera-trash/'))return digest(await files.read(path));
+  if(!files.hashes)return digest(await files.read(path));
   const result=await files.hashes([path],64*1024*1024);
   const hash=result[0];
   if(result.length!==1||typeof hash!=='string'||!/^[0-9a-f]{64}$/.test(hash))throw Error('workspaceUnavailable');
   return hash;
 }
 
-// A single intent covers both writes of a conflict or a type replacement.
+// Persist the complete copy plan before touching the first destination.
 // Only metadata from the verified operation crosses the durability boundary.
-export type ApplyIntent={event:Operation;copy?:FileRevision;copyPath?:string;copyOnly?:boolean;next?:Known};
+export type ApplyIntent={event:Operation;copy?:FileRevision;copyPath?:string;copies?:{revision:FileRevision;path:string}[];copyOnly?:boolean;next?:Known};
 type Prepare=(intent:ApplyIntent)=>Promise<void>;
 
 function finish(state:State,event:Operation){
   state.seen[event.id]=true;
-  if(state.settling?.[event.path]===event.id)delete state.settling[event.path];
+  const pending=state.settling?.[event.path];
+  if(pending&&(pending===event.id||pending!==state.known[event.path]?.id))delete state.settling![event.path];
   if(state.deferredRemovals)delete state.deferredRemovals[event.id];
 }
 
 // Never write to disk during recovery. Reconcile observable effects, leaving
 // unfinished work for normal authenticated replay at the unadvanced cursor.
-export async function reconcile(files:Files,state:State,{event:e,copy,copyOnly,copyPath,next}:ApplyIntent){
+export async function reconcile(files:Files,state:State,{event:e,copy,copyOnly,copyPath,copies,next}:ApplyIntent){
   await files.recoverParent?.(e.path);
-  if(copy){
-    const path=copyPath??legacyConflictPath(e.path,copy.id);
-    const matches=await files.kind(path)==='file'&&await existingHash(files,path)===copy.hash;
-    if(matches&&!copyPath)state.known[path]={...copy,dir:false,deleted:false};
-    if(!matches&&copyPath&&next&&!copyOnly){
-      // A user may have moved the copy. Never acknowledge a missing preimage.
+  const planned=copies??(copy?[{path:copyPath??legacyConflictPath(e.path,copy.id),revision:copy}]:[]);
+  for(const {path,revision} of planned){
+    const matches=await files.kind(path)==='file'&&await existingHash(files,path)===revision.hash;
+    if(!matches){
+      if(copyOnly)return false;
       const old=state.known[e.path];
       const current=await files.kind(e.path);
       if(old&&!old.deleted?current!=='file'||await existingHash(files,e.path)!==old.hash:current!==null)
         throw Error('missingStagedChange');
       return false;
     }
-    if(copyOnly){
-      if(matches){if(next)state.known[e.path]=next;finish(state,e);}
-      return matches;
-    }
+    if(!copies&&!copyPath)state.known[path]={...revision,dir:false,deleted:false};
+  }
+  if(copyOnly&&planned.length){
+    if(next)state.known[e.path]=next;
+    finish(state,e);
+    return true;
   }
   const prev=state.known[e.path];
   const kind=await files.kind(e.path);
@@ -299,20 +301,30 @@ async function restoreTip(files:Files,path:string,t:Tip,restore?:Restore){
     if(await digest(bytes)===t.hash)return bytes;
   }
   const bytes=await restore?.(t,path);
-  if(!bytes||await digest(bytes)!==t.hash)throw Error('missingStagedChange');
-  return bytes;
+  return bytes&&await digest(bytes)===t.hash?bytes:undefined;
 }
 
 export async function apply(files:Files,state:State,e:Operation,body:IncomingBody,prepare?:Prepare,restore?:Restore,settling=false){
   let next:Known|undefined;
   let prepared=false;
-  async function before(copy?:FileRevision,copyOnly=false,copyPath?:string){
-    if(!prepare||prepared)return;
-    const projection=next&&(next.id!==e.id||next.others||next.missing||copy)?next:undefined;
-    await prepare(copy||projection?{event:e,copy,copyOnly,copyPath,next:projection}:{event:e});
+  const copies:{path:string;revision:FileRevision;content?:Uint8Array<ArrayBuffer>}[]=[];
+  async function before(copyOnly=false){
+    if(prepared)return;
+    const planned=copies.map(({path,revision})=>({path,revision}));
+    const projection=next&&(next.id!==e.id||next.others||next.missing||planned.length)?next:undefined;
+    const first=planned[0];
+    const intent:ApplyIntent={event:e};
+    if(projection)intent.next=projection;
+    if(first){
+      intent.copyOnly=copyOnly;
+      if(planned.length===1){intent.copy=first.revision;intent.copyPath=first.path;}
+      else intent.copies=planned;
+    }
+    await prepare?.(intent);
     prepared=true;
+    for(const {path,content} of copies)if(content)await files.write(path,content,null);
   }
-  async function saveConflict({id,hash,modifiedMs}:FileRevision,content:Uint8Array<ArrayBuffer>,only:boolean){
+  async function planConflict({id,hash,modifiedMs}:FileRevision,content:Uint8Array<ArrayBuffer>){
     if(await digest(content)!==hash)throw Error('workspaceChanged');
     for(let n=12;n<=32;n+=4){
       const path=conflictPath(e.path,id,n);
@@ -321,10 +333,10 @@ export async function apply(files:Files,state:State,e:Operation,body:IncomingBod
       if(kind && (kind!=='file'||await existingHash(files,path)!==hash))continue;
       const loser=next?.others?.find(t=>t.id===id);
       if(loser){
+        loser.source=path;
         for(const t of next!.others!)if(t.hash===hash&&!t.source)t.source=path;
       }
-      await before({id,hash,modifiedMs},only,path);
-      if(!kind)await files.write(path,content,null);
+      copies.push({path,revision:{id,hash,modifiedMs},content:kind?undefined:content});
       return;
     }
     throw Error('conflictNameOccupied');
@@ -360,8 +372,8 @@ export async function apply(files:Files,state:State,e:Operation,body:IncomingBod
     if(present==='file'){
       if(!prev||prev.dir||prev.deleted)return 'deferred';
       const concurrent=prev.id!==e.base;
-      if(concurrent)await saveConflict(prev,await files.read(e.path),false);
-      else await before();
+      if(concurrent)await planConflict(prev,await files.read(e.path));
+      await before();
       await files.remove(e.path,prev.hash,concurrent);
       result=concurrent?'conflict':'removed';
     }
@@ -393,7 +405,8 @@ export async function apply(files:Files,state:State,e:Operation,body:IncomingBod
     if(prev?.dir||present==='dir'){
       if(e.op==='file'){
         if(present==='dir'&&(!prev?.dir||prev.deleted||prev.id!==e.base)){
-          await saveConflict(known(e),bytes!,true);
+          await planConflict(known(e),bytes!);
+          await before(true);
           result='conflict';
         }else{
           if(present==='dir'){
@@ -414,22 +427,24 @@ export async function apply(files:Files,state:State,e:Operation,body:IncomingBod
       const replace=changes&&(next.deleted?!prev?.deleted:prev?.deleted||prev?.hash!==next.hash);
       const winnerBytes=replace&&!next.deleted
         ?next.id===e.id?bytes:await restoreTip(files,e.path,next,restore):undefined;
+      if(replace&&!next.deleted&&!winnerBytes)return 'deferred';
       const localLoses=prev&&!prev.deleted&&changes&&next.others?.some(t=>t.id===prev.id);
       const incomingLoses=bytes&&!plan.ancestor&&next.id!==e.id;
       // Equal hashes can share the working file until its branch changes.
       const shared=prev&&!prev.deleted&&replace&&next.others?.find(t=>!t.source&&t.hash===prev.hash);
       if(shared&&!localLoses&&shared.id!==e.id){
-        await saveConflict(shared,await files.read(e.path),false);
+        await planConflict(shared,await files.read(e.path));
         result='conflict';
       }
       if(localLoses&&prev.hash!==next.hash){
-        await saveConflict(prev,await files.read(e.path),false);
+        await planConflict(prev,await files.read(e.path));
         result='conflict';
       }
       if(incomingLoses&&e.hash!==next.hash){
-        await saveConflict(known(e),bytes!,!replace);
+        await planConflict(known(e),bytes!);
         result='conflict';
       }
+      if(copies.length)await before(!replace);
       if(replace){
         if(next.deleted){
           if(present==='file'&&prev){

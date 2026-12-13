@@ -1,4 +1,4 @@
-import {rebuild} from './causal-history';
+import {rebuild,indexPage,type HistoryEntry} from './causal-history';
 import {loadHistory} from './journal-history';
 import {stagedMail} from './staged-mail';
 import {compactJournal,readLocalJournal,readJournal,trackJournal,type MailFailure} from './workspace-journal';
@@ -150,31 +150,48 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       if(await reconcile(files,state,pendingApply))retire(event,true);
       await commit();
     }
+    async function resetGeneration(validity:string){
+      state.validity=validity;
+      state.cursor=0;
+      state.rebuilt=0;
+      resetInvalidMail();
+      await save(null);
+    }
     if(state.rebuilt!==true){
       progress('Проверка входящих писем');
-      await rebuild(db,prefix,state,after=>fetchWorkspacePage(account,after,sessionId),async item=>{
+      const changed=await rebuild(db,prefix,state,after=>fetchWorkspacePage(account,after,sessionId),async item=>{
         const format=formats.get(item.source);
         if(!format)return [];
         try{return (await readMessage(item,key,format)).packets;}
         catch(error){if(isInvalidMailPacket(error))return [];throw error;}
       },save);
+      if(changed!==undefined)await resetGeneration(changed);
     }
+    const unavailable=new Set<string>();
     const restore:Restore=async(t,path)=>{
+      if(unavailable.has(t.id))return;
+      unavailable.add(t.id);
       if(!t.mail||t.mail.validity!==state.validity)return;
       let bytes:Uint8Array<ArrayBuffer>|undefined;
-      for(const [part,uid] of t.mail.uids.entries()){
-        if(!uid)return;
-        const page=await fetchWorkspacePage(account,uid-1,sessionId,1);
-        if(page.uidValidity!==state.validity)return;
-        const item=page.messages.find(m=>m.uid===uid);
-        const format=item&&formats.get(item.source);
-        if(!item||!format)return;
-        const packet=(await readMessage(item,key,format)).packets.find(p=>p.event.id===t.id&&p.event.path===path&&p.part===part);
-        if(!packet||packet.event.hash!==t.hash||packet.count!==t.mail.uids.length||packet.event.size>limit)return;
-        bytes??=new Uint8Array(packet.event.size);
-        const size=packet.partSize??partSizes[format];
-        bytes.set(packetBytes(packet,size),part*size);
+      try{
+        for(const [part,uid] of t.mail.uids.entries()){
+          if(!uid)return;
+          const page=await fetchWorkspacePage(account,uid-1,sessionId,1);
+          if(page.uidValidity!==state.validity)return;
+          const item=page.messages.find(m=>m.uid===uid);
+          const format=item&&formats.get(item.source);
+          if(!item||!format)return;
+          const packet=(await readMessage(item,key,format)).packets.find(p=>p.event.id===t.id&&p.event.path===path&&p.part===part);
+          if(!packet||packet.event.hash!==t.hash||packet.count!==t.mail.uids.length||packet.event.size>limit)return;
+          bytes??=new Uint8Array(packet.event.size);
+          const size=packet.partSize??partSizes[format];
+          bytes.set(packetBytes(packet,size),part*size);
+        }
+      }catch(error){
+        if(isInvalidMailPacket(error))return;
+        throw error;
       }
+      unavailable.delete(t.id);
       return bytes;
     };
     const active=new Set(Object.keys(waiting).map(id=>prefix+':waiting:'+id));
@@ -207,16 +224,6 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       });
       sent+=batch.length;
     },save,paths=>loadHistory(db,prefix,state,[],paths));
-    const settling=Object.keys(state.settling??{});
-    if(settling.length)await loadHistory(db,prefix,state,[],settling.filter(path=>!state.known[path]));
-    for(const path of settling){
-      const current=state.known[path];
-      if(!current?.origin||state.settling?.[path]!==current.id||initialIgnore(path))continue;
-      const event:Operation={...current.origin,path,id:current.id,hash:current.hash,time:current.modifiedMs,
-        op:current.deleted?'remove':'file',size:0};
-      record(await apply(files,state,event,new Uint8Array(),prepare,restore,true));
-      await commit();
-    }
     await loadHistory(db,prefix,state,Object.values(state.deferredRemovals??{}));
     const policy=JSON.stringify([rules,limit]);
     if(state.policy!==policy){state.cursor=0;state.policy=policy;await save();}
@@ -232,7 +239,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       if(parsed.packets.length>1)decoded.put(item,format,parsed);
       return parsed;
     }
-    async function* incoming(page:Page,boundary:number,applying:boolean,cached=false){
+    async function* incoming(page:Page,boundary:number,applying:boolean,cached=false,history?:HistoryEntry[]){
       function reject(uid:number,reason:MailFailure){
         invalid.set(uid,reason);
         if(applying){state.invalidMail??={};state.invalidMail[uid]=reason;}
@@ -260,6 +267,22 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
                 ?await checkFileBody(packet.body,packet.event.size,packet.event.hash)
                 :packetBytes(packet,packet.partSize??partSizes[format]);
               if(keepBodies)parsed.bytes.set(packet,bytes);
+            }
+            if(!applying)for(const {event,part} of parsed.packets){
+              if(history){
+                if(safePath(event.path))history.push({event,part,uid:item.uid});
+                continue;
+              }
+              // A missing letter may return under a new UID after discovery.
+              // Refresh only existing candidates, without replaying the file.
+              const current=state.known[event.path];
+              const tip=current?.others?.find(t=>t.id===event.id&&t.hash===event.hash);
+              if(!current||!tip||event.op!=='file')continue;
+              const uids=tip.mail?.validity===page.uidValidity?[...tip.mail.uids]:[];
+              if(uids[part]===item.uid)continue;
+              uids[part]=item.uid;
+              tip.mail={validity:page.uidValidity,uids};
+              state.known[event.path]={...current};
             }
             // Only after authentication and validation of every body. The
             // application pass would skip every operation in this message.
@@ -365,6 +388,9 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       if(event.path!=='.tesseraignore')await applyDeferredRemovals(files,state,ignore,record,commit,prepare,restore);
       for(const stagedKey of stagedKeys)await staging.remove(stagedKey);
     }
+    const settling=Object.keys(state.settling??{});
+    const pendingPaths=[...settling,...Object.values(waiting).map(entry=>entry.path)];
+    if(pendingPaths.length)await loadHistory(db,prefix,state,[],pendingPaths.filter(path=>!state.known[path]));
     // Discover incoming rules before materializing any other files from this mailbox snapshot.
     let scanned=state.cursor;
     let cacheStart=scanned;
@@ -373,17 +399,24 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       progress('Проверка входящих писем');
       const page=await fetchWorkspacePage(account,scanned,sessionId);
       if(state.validity!==null&&state.validity!==page.uidValidity){
-        scanned=0;cacheStart=0;state.cursor=0;state.validity=page.uidValidity;
-        invalid.clear();decoded.clear();resetInvalidMail();
-        await clearMailCache(db,mailCache);await save();continue;
+        scanned=0;cacheStart=0;
+        invalid.clear();decoded.clear();unavailable.clear();
+        await clearMailCache(db,mailCache);
+        await resetGeneration(page.uidValidity);
+        continue;
       }
       state.validity=page.uidValidity;
       const next=Number(page.lastFetchedUid);
       if(!Number.isSafeInteger(next)||next<scanned)throw Error('invalidCursor');
-      if(next===scanned)break;
-      for await(const {item,packet,format,parsed} of incoming(page,next,false)){
+      if(next===scanned){
+        if(state.rebuilt!==true){state.rebuilt=true;await save(null);}
+        break;
+      }
+      const history=typeof state.rebuilt==='number'&&next>state.rebuilt?[] as HistoryEntry[]:undefined;
+      for await(const {item,packet,format,parsed} of incoming(page,next,false,false,history)){
         if(packet.event.path==='.tesseraignore')await receive(item,packet,format,parsed);
       }
+      if(history)await indexPage(db,prefix,state,history,page.uidValidity,next,save);
       if(cacheAvailable){
         try{await storeValue(db,mailCache+scanned,'put',page);}
         catch(error){
@@ -399,6 +432,14 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       state.policy=JSON.stringify([updatedRules,limit]);
       state.cursor=0;
       await save();
+    }
+    for(const path of settling){
+      const current=state.known[path];
+      if(!current?.origin||state.settling?.[path]!==current.id||ignore(path))continue;
+      const event:Operation={...current.origin,path,id:current.id,hash:current.hash,time:current.modifiedMs,
+        op:current.deleted?'remove':'file',size:0};
+      record(await apply(files,state,event,new Uint8Array(),prepare,restore,true));
+      await commit();
     }
     while(state.cursor<scanned){
       const cursor=state.cursor;
@@ -435,7 +476,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
     const pending=new Set(Object.keys(incomplete).map(transfer=>transfer.split(':')[0]).filter(id=>id&&!waiting[id])).size;
     return {sent,...applied,skipped:excluded,pending,invalidMail:invalid.size,
       deferred:Object.values(state.deferredRemovals??{}).filter(event=>!ignore(event.path)).length,
-      waiting:Object.values(waiting).filter(entry=>!ignore(entry.path)&&entry.size<=limit).length};
+      waiting:Object.keys(state.settling??{}).filter(path=>!ignore(path)).length+Object.values(waiting).filter(entry=>!ignore(entry.path)&&entry.size<=limit).length};
   }finally{
     await closeMailSession(sessionId).catch(()=>undefined);
     // Committed deltas remain recoverable if optional compaction fails.

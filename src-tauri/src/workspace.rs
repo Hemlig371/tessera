@@ -237,7 +237,7 @@ pub async fn workspace_io(app:tauri::AppHandle,op:String,path:String,data:Option
         if op=="kind"&&path==".tesseraignore"{recover_directory(&base)?;}
         let p=if let Some(name)=path.strip_prefix(".tessera-trash/"){
             if name.contains('/') || !name.contains(" (conflict ") ||
-                !matches!(op.as_str(),"kind"|"read"|"write") || expected.is_some(){
+                !matches!(op.as_str(),"kind"|"read"|"write"|"conflictHash") || expected.is_some(){
                 return Err("unsupportedPath".into());
             }
             let trash=base.join(".tessera-trash");
@@ -262,6 +262,7 @@ pub async fn workspace_io(app:tauri::AppHandle,op:String,path:String,data:Option
                 Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(Value::Null),
                 _=>Err("workspaceUnavailable".into()),
             },
+            "conflictHash" if path.starts_with(".tessera-trash/")=>Ok(json!(scan_hash(&p,LIMIT)?)),
             "read"=>Ok(json!(STANDARD.encode(read(&p)?))),
             "mkdir"=>{fs::create_dir_all(p).map_err(failure)?;Ok(Value::Null)},
             "rmdir"=>{

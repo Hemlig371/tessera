@@ -21,6 +21,7 @@ export async function withWorkspaceLock<T>(action:()=>Promise<T>){
 }
 export const files:Files={recoverParent:mobile?undefined:path=>io<void>('recoverParent',path),
   list:(excluded,parent)=>io<Entry[]>('list',parent,excluded?.length?JSON.stringify(excluded):null),read:async path=>un64(await io<string>('read',path)),
-  hashes:(paths,limit)=>io<(string|null)[]>('hashes','',JSON.stringify({paths,limit})),
+  hashes:async(paths,limit)=>paths.length===1&&paths[0]!.startsWith('.tessera-trash/')
+    ?[await io<string>('conflictHash',paths[0])]:io<(string|null)[]>('hashes','',JSON.stringify({paths,limit})),
   kind:async path=>(await io<'file'|'dir'|null>('kind',path))??null,
   write:(path,data,expected)=>io('write',path,b64(data),expected),mkdir:path=>io('mkdir',path),rmdir:path=>io('rmdir',path),remove:(path,expected,copied)=>io(copied?'removeCopied':'remove',path,null,expected)};

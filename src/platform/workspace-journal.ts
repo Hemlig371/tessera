@@ -1,15 +1,15 @@
 import {clearFailures,marker,saveHistory,saveSeen,splitSnapshot} from './journal-history';
-import type {State} from '../core/folder-sync';
+import type {ApplyIntent,State} from '../core/folder-sync';
 import type {MailFormat} from '../core/mail-packet';
 
 export type MailFailure='invalidMessage'|'invalidPacket';
-export type Journal=State & {cursor:number;validity:string|null;policy?:string;headerScan?:boolean;incomplete?:Record<string,number[]>;
+export type Journal=State & {pendingApply?:ApplyIntent;cursor:number;validity:string|null;policy?:string;headerScan?:boolean;incomplete?:Record<string,number[]>;
   waiting?:Record<string,{format:MailFormat;path:string;size:number}>;
   obsolete?:Record<string,{path:string;device?:string}>;invalidMail?:Record<number,MailFailure>};
 
 const maps=['known','seen','sentParts','outgoing','deferredRemovals','incomplete','waiting','obsolete','invalidMail'] as const;
 type MapName=typeof maps[number];
-type Row={map:MapName;key:string;value:unknown}|{head:Omit<Journal,MapName>};
+type Row={map:MapName;key:string;value:unknown}|{head:Omit<Journal,MapName>}|{intent:ApplyIntent|undefined};
 type JournalMap=Record<string,unknown>;
 
 const rows=(prefix:string)=>IDBKeyRange.bound([prefix],[prefix,[]]);
@@ -33,6 +33,7 @@ function read(tx:IDBTransaction,prefix:string,ready:(state:Journal|undefined)=>v
     const merged=head&&'head' in head?{known:{},seen:{},...state,...head.head}:state??(local?{known:{},seen:{},device:'',cursor:0,validity:null}:undefined);
     for(const entry of entries){
       if('head' in entry || !merged)continue;
+      if('intent' in entry){merged.pendingApply=entry.intent;continue;}
       const map=table(merged,entry.map)??((merged as Record<string,unknown>)[entry.map]={}) as JournalMap;
       replay(map,entry);
     }
@@ -149,16 +150,25 @@ export function trackJournal(db:IDBDatabase,prefix:string,initial:Journal,hasSna
     dirty.delete('invalidMail');
     Reflect.deleteProperty(initial,'invalidMail');
   }
+  let savedIntent=state.pendingApply;
   let savedHead=hasSnapshot?JSON.stringify(metadata()):undefined;
   async function save(){
     const head=metadata();
     const signature=JSON.stringify(head);
-    if(!resetFailures&&!dirty.size&&signature===savedHead)return;
+    const intent=state.pendingApply;
+    if(!resetFailures&&!dirty.size&&signature===savedHead&&intent===savedIntent)return;
     await new Promise<void>((resolve,reject)=>{
       const tx=db.transaction('sync','readwrite');
       const store=tx.objectStore('sync');
       tx.oncomplete=()=>resolve();
       tx.onabort=()=>reject(tx.error);
+      // A synchronous request error must not commit a partial receipt.
+      try{enqueue(store);}catch(error){tx.abort();reject(error);}
+    });
+    function enqueue(store:IDBObjectStore){
+      // Overwrite a single delta without rewriting the full ignore policy.
+      // An explicit empty delta also clears intents in compacted snapshots.
+      if(intent!==savedIntent)store.put({intent},[prefix,'intent']);
       if(signature!==savedHead)store.put({head},[prefix,'head']);
       if(resetFailures)clearFailures(store,prefix);
       for(const [map,keys] of dirty){
@@ -180,7 +190,8 @@ export function trackJournal(db:IDBDatabase,prefix:string,initial:Journal,hasSna
           store.put({map,key,value},[prefix,'map',map,key]);
         }
       }
-    });
+    }
+    savedIntent=intent;
     savedHead=signature;
     resetFailures=false;
     dirty.clear();

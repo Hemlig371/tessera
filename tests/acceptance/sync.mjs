@@ -436,6 +436,97 @@ async function journalReceipts(){
   await d.page.context().close();
 }
 
+// Interrupt the bridge after a real mutation, before its caller can save.
+// A second failure can abort the receipt during startup reconciliation.
+async function interruptApply(d,number=1){
+  const {page}=d;
+  await page.evaluate(n=>{
+    const invoke=window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke=async(cmd,args)=>{
+      const result=await invoke(cmd,args);
+      if(cmd==='workspace_io'&&['write','remove','mkdir','rmdir'].includes(args.op)&&!--n){
+        window.interruptedPath=args.path;
+        await new Promise(()=>{});
+      }
+      return result;
+    };
+  },number);
+  await page.getByRole('button',{name:'Синхронизировать',exact:true}).click();
+  const path=await (await page.waitForFunction(()=>window.interruptedPath)).jsonValue();
+  await page.reload();
+  await page.getByRole('heading',{name:'Рабочая папка'}).waitFor();
+  return path;
+}
+
+async function applyRecovery(){
+  messages.length=0;
+  const a=await device('apply-a'),b=await device('apply-b'),c=await device('apply-offline');
+  await a.page.getByRole('button',{name:'Создать ключ'}).click();
+  const key=await a.page.getByLabel('Ключ пространства').inputValue();
+  for(const d of [b,c])await d.page.getByLabel('Ключ пространства').fill(key);
+  const put=async(name,value)=>{await writeFile(join(a.dir,name),value);await sync(a);};
+  async function converge(){
+    const count=messages.length;
+    for(const d of [b,c,a,b])await sync(d);
+    assert.equal(messages.length,count);
+    const expected=(await journalSnapshot(a.page)).known;
+    for(const d of [b,c]){
+      const {known,history}=await journalSnapshot(d.page);
+      assert.deepEqual(known,expected);
+      assert.deepEqual(await readdir(d.dir),await readdir(a.dir));
+      for(const path of await readdir(a.dir))assert.deepEqual(await readFile(join(d.dir,path)),await readFile(join(a.dir,path)));
+      const deleted=rows=>rows.filter(([,map])=>map==='known').map(([, ,k,v])=>[k,v.id]).sort();
+      assert.deepEqual(deleted(history),deleted((await journalSnapshot(a.page)).history));
+    }
+  }
+  for(const path of ['one','two','three'])await writeFile(join(a.dir,path),'v1');
+  await sync(a);
+  const interrupted=await interruptApply(b,2);
+  await unlink(join(a.dir,interrupted));
+  await sync(a);
+  await b.page.evaluate(()=>{
+    const put=window.IDBObjectStore.prototype.put;
+    window.IDBObjectStore.prototype.put=function(value,...args){
+      const request=put.call(this,value,...args);
+      if(value?.map==='known'){
+        window.IDBObjectStore.prototype.put=put;
+        window.abortedReceipt=value.key;
+        this.transaction.abort();
+      }
+      return request;
+    };
+  });
+  assert.match(await syncStatus(b),/Обмен не завершён/);
+  assert.equal(await b.page.evaluate(()=>window.abortedReceipt),interrupted);
+  await b.page.reload();
+  await converge();
+
+  await put('late','base');
+  await converge();
+  await put('late','v1');
+  await put('late','v2');
+  await interruptApply(b);
+  await converge();
+  assert.equal(await readFile(join(b.dir,'late'),'utf8'),'v2');
+
+  await unlink(join(a.dir,'late'));
+  await sync(a);
+  await interruptApply(b);
+  await put('late','recreated');
+  await converge();
+
+  await put('edited','original');
+  await interruptApply(b);
+  await writeFile(join(b.dir,'edited'),'user');
+  const later=new Date(Date.now()+2000);
+  await utimes(join(b.dir,'edited'),later,later);
+  await sync(b);
+  await sync(a);
+  await converge();
+  assert.equal(await readFile(join(a.dir,'edited'),'utf8'),'user');
+  for(const d of [a,b,c])await d.page.context().close();
+}
+
 async function journalRecovery(){
   const deviceWithJournal=await device('journal-recovery');
   const {page,dir}=deviceWithJournal;
@@ -821,11 +912,14 @@ async function runRegression(){
     assert.equal(snapshot.known['same.txt'].hash,createHash('sha256').update('bbb').digest('hex'));
     await sameMetadata.page.context().close();
   }
-  if(!tls)await journalRecovery();
+  if(!tls){await journalRecovery();await applyRecovery();}
   console.log('UI sync regression scenarios passed.');
 }
 try{
-  if(process.argv.includes('--journal-replay')){
+  if(process.argv.includes('--apply-recovery')){
+    await applyRecovery();
+    console.log('Incoming apply recovery passed.');
+  }else if(process.argv.includes('--journal-replay')){
     await journalReplay();
     console.log('Journal replay passed.');
   }else if(process.argv.includes('--journal')){

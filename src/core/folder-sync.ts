@@ -9,11 +9,12 @@ export type State = {
   outgoing?:Record<string,Operation>; deferredRemovals?:Record<string,Operation>;
 };
 export type Files = {
+  recoverParent?(path:string):Promise<void>;
   list(excluded?:readonly string[],parent?:string):Promise<Entry[]>; read(path:string):Promise<Uint8Array<ArrayBuffer>>;
   hashes?(paths:readonly string[],limit:number):Promise<(string|null)[]>;
   kind(path:string):Promise<'file'|'dir'|null>;
   write(path:string,data:Uint8Array<ArrayBuffer>,expected:string|null):Promise<void>;
-  mkdir(path:string):Promise<void>; remove(path:string,expected:string):Promise<void>; rmdir(path:string):Promise<void>
+  mkdir(path:string):Promise<void>; remove(path:string,expected:string,alreadyCopied?:boolean):Promise<void>; rmdir(path:string):Promise<void>
 };
 export type Packet = {event:Operation;part:number;count:number;body:string;partSize?:number};
 export type Transfer = {event:Operation;bytes:Uint8Array<ArrayBuffer>};
@@ -64,9 +65,23 @@ function known(e:Operation):Known {
   return {id:e.id,hash:e.hash,modifiedMs:e.time,deleted:['remove','rmdir'].includes(e.op),dir:e.op==='dir'||e.op==='rmdir',
     origin:{base:e.base,device:e.device,supersedes:e.supersedes}};
 }
-export function conflictPath(path:string,id:string) {
+function legacyConflictPath(path:string,id:string) {
   const dot=path.lastIndexOf('.'),pos=dot>path.lastIndexOf('/')+1?dot:path.length;
   return path.slice(0,pos)+' (conflict '+id+')'+path.slice(pos);
+}
+export function conflictPath(path:string,id:string,length=12){
+  const name=path.slice(path.lastIndexOf('/')+1);
+  const dot=name.lastIndexOf('.');
+  const suffix=' (conflict '+id.replaceAll('-','').slice(0,length)+')';
+  const encoder=new TextEncoder();
+  const ext=dot>0 && encoder.encode(name.slice(dot)).length<=255-suffix.length-4?name.slice(dot):'';
+  let stem='',remaining=255-suffix.length-encoder.encode(ext).length;
+  for(const char of name.slice(0,name.length-ext.length)){
+    remaining-=encoder.encode(char).length;
+    if(remaining<0)break;
+    stem+=char;
+  }
+  return '.tessera-trash/'+stem+suffix+ext;
 }
 export async function scan(files:Files,limit:number){
   const rules=await files.kind('.tesseraignore')==='file'?new TextDecoder().decode(await files.read('.tesseraignore')):'';
@@ -219,7 +234,7 @@ async function existingHash(files:Files,path:string){
 
 // A single intent covers both writes of a conflict or a type replacement.
 // Only metadata from the verified operation crosses the durability boundary.
-export type ApplyIntent={event:Operation;copy?:FileRevision;copyOnly?:boolean};
+export type ApplyIntent={event:Operation;copy?:FileRevision;copyPath?:string;copyOnly?:boolean};
 type Prepare=(intent:ApplyIntent)=>Promise<void>;
 
 function finish(state:State,event:Operation){
@@ -229,11 +244,12 @@ function finish(state:State,event:Operation){
 
 // Never write to disk during recovery. Reconcile observable effects, leaving
 // unfinished work for normal authenticated replay at the unadvanced cursor.
-export async function reconcile(files:Files,state:State,{event:e,copy,copyOnly}:ApplyIntent){
+export async function reconcile(files:Files,state:State,{event:e,copy,copyOnly,copyPath}:ApplyIntent){
+  await files.recoverParent?.(e.path);
   if(copy){
-    const path=conflictPath(e.path,copy.id);
+    const path=copyPath??legacyConflictPath(e.path,copy.id);
     const matches=await files.kind(path)==='file'&&await existingHash(files,path)===copy.hash;
-    if(matches)state.known[path]={...copy,dir:false,deleted:false};
+    if(matches&&!copyPath)state.known[path]={...copy,dir:false,deleted:false};
     if(copyOnly){
       if(matches)finish(state,e);
       return matches;
@@ -260,10 +276,22 @@ export async function reconcile(files:Files,state:State,{event:e,copy,copyOnly}:
 
 export async function apply(files:Files,state:State,e:Operation,body:IncomingBody,prepare?:Prepare){
   let prepared=false;
-  async function before(copy?:FileRevision,copyOnly=false){
+  async function before(copy?:FileRevision,copyOnly=false,copyPath?:string){
     if(!prepare||prepared)return;
-    await prepare({event:e,copy,copyOnly});
+    await prepare({event:e,copy,copyOnly,copyPath});
     prepared=true;
+  }
+  async function saveConflict({id,hash,modifiedMs}:FileRevision,content:Uint8Array<ArrayBuffer>,only:boolean){
+    if(await digest(content)!==hash)throw Error('workspaceChanged');
+    for(let n=12;n<=32;n+=4){
+      const path=conflictPath(e.path,id,n);
+      const kind=await files.kind(path);
+      if(kind && (kind!=='file'||await existingHash(files,path)!==hash))continue;
+      await before({id,hash,modifiedMs},only,path);
+      if(!kind)await files.write(path,content,null);
+      return;
+    }
+    throw Error('conflictNameOccupied');
   }
   if(!safePath(e.path))throw Error('unsupportedPath');
   if(state.seen[e.id])return;
@@ -282,6 +310,12 @@ export async function apply(files:Files,state:State,e:Operation,body:IncomingBod
   function deferRemoval(){
     state.deferredRemovals??={};
     state.deferredRemovals[e.id]=e;
+  }
+  const directAncestor=prev?.origin?.base===e.id;
+  const newer=!prev||e.time>prev.modifiedMs||(e.time===prev.modifiedMs&&e.id>prev.id);
+  if(directAncestor){
+    finish(state,e);
+    return;
   }
   if((e.op==='remove'||e.op==='rmdir') && e.base && prev?.id!==e.base && !state.seen[e.base]){
     deferRemoval();
@@ -310,11 +344,13 @@ export async function apply(files:Files,state:State,e:Operation,body:IncomingBod
       state.known[e.path]=known(e);
     }
   }else if(e.op==='remove'){
-    if(prev && !prev.dir && !prev.deleted && prev.id===e.base){
-      if(await files.kind(e.path)==='file'){
-        await before();
-        await files.remove(e.path,prev.hash);
-        result='removed';
+    if(prev && !prev.dir && (prev.id===e.base||newer)){
+      if(!prev.deleted && await files.kind(e.path)==='file'){
+        const concurrent=prev.id!==e.base;
+        if(concurrent)await saveConflict(prev,await files.read(e.path),false);
+        else await before();
+        await files.remove(e.path,prev.hash,concurrent);
+        result=concurrent?'conflict':'removed';
       }
       state.known[e.path]=known(e);
     }
@@ -328,22 +364,13 @@ export async function apply(files:Files,state:State,e:Operation,body:IncomingBod
     const present=await files.kind(e.path);
     const local=prev && !prev.deleted?prev:null;
     const concurrentWithDeletion=!!prev?.deleted && prev.id!==e.base;
-    const action=present==='dir'&&!fromDirectory?'keep-incoming-copy':
+    const action=concurrentWithDeletion&&!prev.dir?(newer?'apply':'keep-incoming-copy'):
+      present==='dir'&&!fromDirectory?'keep-incoming-copy':
       resolveFileChange(local,{kind:'write',base:e.base,revision:known(e)},false,concurrentWithDeletion);
     if(action==='keep-local-copy' || action==='keep-incoming-copy'){
       result='conflict';
       const displaced=action==='keep-local-copy'?local!:known(e);
-      const copy=conflictPath(e.path,displaced.id);
-      const content=action==='keep-local-copy'?await files.read(e.path):bytes;
-      if(await digest(content)!==displaced.hash)throw Error('workspaceChanged');
-      const existing=await files.kind(copy);
-      if(!existing){
-        const {id,hash,modifiedMs}=displaced;
-        await before({id,hash,modifiedMs},action==='keep-incoming-copy');
-        await files.write(copy,content,null);
-      }
-      else if(await existingHash(files,copy)!==displaced.hash)throw Error('conflictNameOccupied');
-      state.known[copy]={id:displaced.id,hash:displaced.hash,modifiedMs:displaced.modifiedMs,dir:false,deleted:false};
+      await saveConflict(displaced,action==='keep-local-copy'?await files.read(e.path):bytes,action==='keep-incoming-copy');
     }
     if(action==='apply'||action==='keep-local-copy'){
       if(local?.hash!==e.hash){

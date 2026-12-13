@@ -106,7 +106,13 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
         // Leave that file intact if something already occupies the destination.
         rows.singleOrNull { !it.dir && it.name==tx.optString("temp") }?.let {check(D.deleteDocument(resolver,it.uri))}
         clearTransaction()
-        if(old!=null && target!=null)archiveToTrash(parent,old.uri,tx.getString("name"))
+        if(old!=null && target!=null){
+            val unchanged=tx.has("preimage") && runCatching {
+                hash(target.uri)==tx.getString("hash") && hash(old.uri)==tx.getString("preimage")
+            }.getOrDefault(false)
+            if(!unchanged || !runCatching { D.deleteDocument(resolver,old.uri) }.getOrDefault(false))
+                archiveToTrash(parent,old.uri,tx.getString("name"))
+        }
     }
     private fun scanHashes(data:String):JSONArray {
         val request=JSONObject(data)
@@ -148,7 +154,11 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
             if(path.isEmpty())visit(root,"") else visit(descend(parts(path),false),"$path/")
             return out
         }
-        val names=parts(path)
+        val names=if(path.startsWith(".tessera-trash/")){
+            val name=parts(path.substringAfter('/')).single()
+            require(name.contains(" (conflict ") && expected==null && op in listOf("kind","read","write"))
+            listOf(".tessera-trash",name)
+        }else parts(path)
         if(op=="kind"){
             var dir=root
             for((index,name) in names.withIndex()){
@@ -166,7 +176,7 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
         if(op=="read")return Base64.encodeToString(bytes(requireNotNull(old).uri),Base64.NO_WRAP)
         val suffix=UUID.randomUUID().toString()
         val backup=".tessera-recovery-$suffix-${name.take(32)}"
-        if(op=="remove" || op=="rmdir"){
+        if(op=="removeCopied" || op=="remove" || op=="rmdir"){
             val entry=requireNotNull(old)
             if(op=="rmdir")check(entry.dir && !containsUserEntries(entry.uri))
             else check(!entry.dir && hash(entry.uri)==expected)
@@ -176,7 +186,9 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
                 val saved=rename(parent,entry.uri,backup)
                 if(entry.dir)check(!containsUserEntries(saved))else check(hash(saved)==expected)
                 clearTransaction()
-                archiveToTrash(parent,saved,name)
+                if(op!="removeCopied" || !runCatching {
+                    hash(saved)==expected && D.deleteDocument(resolver,saved)
+                }.getOrDefault(false))archiveToTrash(parent,saved,name)
             } finally { recover() }
             return null
         }
@@ -186,7 +198,7 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
         check(raw.size<=64*1024*1024)
         val temp=".tessera-stage-$suffix.tmp"
         val digest=MessageDigest.getInstance("SHA-256").digest(raw).joinToString("") { "%02x".format(it) }
-        val tx=JSONObject().put("parent",parent.toString()).put("name",name).put("temp",temp).put("backup",backup).put("hash",digest)
+        val tx=JSONObject().put("parent",parent.toString()).put("name",name).put("temp",temp).put("backup",backup).put("hash",digest).put("preimage",expected)
         check(log.edit().putString(tree.toString(),tx.toString()).commit())
         try {
             val staged=create(parent,temp,"application/octet-stream")

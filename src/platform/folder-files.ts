@@ -19,7 +19,8 @@ export async function withWorkspaceLock<T>(action:()=>Promise<T>){
     return action();
   });
 }
-export const files:Files={list:(excluded,parent)=>io<Entry[]>('list',parent,excluded?.length?JSON.stringify(excluded):null),read:async path=>un64(await io<string>('read',path)),
+export const files:Files={recoverParent:mobile?undefined:path=>io<void>('recoverParent',path),
+  list:(excluded,parent)=>io<Entry[]>('list',parent,excluded?.length?JSON.stringify(excluded):null),read:async path=>un64(await io<string>('read',path)),
   hashes:(paths,limit)=>io<(string|null)[]>('hashes','',JSON.stringify({paths,limit})),
   kind:async path=>(await io<'file'|'dir'|null>('kind',path))??null,
-  write:(path,data,expected)=>io('write',path,b64(data),expected),mkdir:path=>io('mkdir',path),rmdir:path=>io('rmdir',path),remove:(path,expected)=>io('remove',path,null,expected)};
+  write:(path,data,expected)=>io('write',path,b64(data),expected),mkdir:path=>io('mkdir',path),rmdir:path=>io('rmdir',path),remove:(path,expected,copied)=>io(copied?'removeCopied':'remove',path,null,expected)};

@@ -158,3 +158,109 @@ it('selects the same winner for three sibling revisions in every order',async()=
     expect(disk.size).toBe(3);
   }
 });
+
+function* permutations(ids:string):Generator<string>{
+  if(!ids){yield '';return;}
+  for(const id of ids)for(const rest of permutations(ids.replace(id,'')))yield id+rest;
+}
+
+it('converges through gaps, non-monotonic timestamps, deletion and repeated crash recovery',async()=>{
+  for(const order of permutations('abcde')){
+    const {files,event,disk,state}=await fixture();
+    const operations:Record<string,[string,number]>={a:['old',10],b:['a',5],c:['old',8],d:['b',4],e:['d',7]};
+    for(const id of order){
+      const [base,time]=operations[id]!;
+      const body=new TextEncoder().encode(id==='e'?'':id);
+      const change:Operation={...event,id,device:id,time,base,op:id==='e'?'remove':'file',
+        hash:body.length?await digest(body):'',size:body.length};
+      const snapshot=structuredClone(state);
+      let intent:ApplyIntent|undefined;
+      await apply(files,state,change,body,async i=>{intent=structuredClone(i);});
+      if(intent){
+        for(let retry=0;retry<2;retry++){
+          const restored=structuredClone(snapshot);
+          expect(await reconcile(files,restored,intent),order).toBe(true);
+          expect(restored.known[path],order).toEqual(state.known[path]);
+        }
+      }
+      await apply(files,state,change,body);
+      await applyDeferredRemovals(files,state,()=>false,()=>{},async()=>{});
+    }
+    expect(state.known[path]?.id,order).toBe('c');
+    expect(state.known[path]?.missing,order).toBeUndefined();
+    expect(state.known[path]?.others?.map(t=>t.id),order).toEqual(['e']);
+    expect(disk.get(path),order).toEqual(new TextEncoder().encode('c'));
+  }
+});
+
+it('does not replace a working file when the promoted version is unavailable',async()=>{
+  const {files,event,disk,state}=await fixture();
+  const data=new TextEncoder().encode('alternative');
+  const sibling={...event,base:null,time:0,size:data.length,hash:await digest(data)};
+  await apply(files,state,sibling,data);
+  disk.delete(conflictPath(path,sibling.id));
+  const child={...event,id:'backwards',time:-1};
+  await expect(apply(files,state,child,bytes)).rejects.toThrow('missingStagedChange');
+  expect(disk.get(path)).toEqual(bytes);
+  expect(state.seen[child.id]).toBeUndefined();
+  await apply(files,state,child,bytes,undefined,async()=>data);
+  expect(disk.get(path)).toEqual(data);
+});
+
+it('preserves a concurrent file when the other device created a directory',async()=>{
+  const {state,event,files,disk}=await fixture();
+  const dir:Operation={...event,op:'dir',base:null,hash:'',size:0};
+  await apply(files,state,dir,new Uint8Array());
+  expect(disk.get(path)).toBe('dir');
+  expect(disk.get(conflictPath(path,'old'))).toEqual(bytes);
+  expect(state.known[path]?.dir).toBe(true);
+});
+
+it('does not replace a nonempty directory even with a newer descendant',async()=>{
+  const {state,event,files,disk}=await fixture(true);
+  files.list=async()=>[{path:path+'/child',dir:false,size:1,time:1}];
+  expect(await apply(files,state,event,bytes)).toBe('deferred');
+  expect(disk.get(path)).toBe('dir');
+  expect(state.seen[event.id]).toBeUndefined();
+});
+
+it('uses supersedes to remove an abandoned tip even after clocks move backwards',async()=>{
+  const {state,event,files,disk}=await fixture();
+  const pending={...event,id:'abandoned',time:99};
+  await apply(files,state,pending,bytes);
+  const data=new TextEncoder().encode('finished');
+  await apply(files,state,{...event,supersedes:[pending.id],time:0,size:data.length,hash:await digest(data)},data);
+  expect(state.known[path]?.id).toBe(event.id);
+  expect(disk.size).toBe(1);
+});
+
+it('keeps a shared file available when two initially identical branches diverge',async()=>{
+  const {state,event,files,disk}=await fixture();
+  await apply(files,state,{...event,base:null},bytes);
+  expect(disk.size).toBe(1);
+  const data=new TextEncoder().encode('change');
+  await apply(files,state,{...event,id:'child',base:event.id,time:4,size:data.length,hash:await digest(data)},data);
+  await apply(files,state,{...event,id:'later',base:'child',time:0,size:data.length,hash:await digest(data)},data);
+  expect(disk.get(path)).toEqual(bytes);
+  expect(state.known[path]?.id).toBe('old');
+});
+
+it('promotes a future sibling after local deletion and eviction of old receipts',async()=>{
+  const {state,event,files,disk}=await fixture();
+  state.known[path]!.modifiedMs=Number.MAX_SAFE_INTEGER;
+  const data=new TextEncoder().encode('future');
+  await apply(files,state,{...event,base:null,time:Number.MAX_SAFE_INTEGER-1,
+    size:data.length,hash:await digest(data)},data);
+  disk.delete(path);
+  const sent:Operation[]=[];
+  await collect(files,state,100,false,async batch=>{sent.push(...batch.map(t=>t.event));},async()=>{});
+  const local=sent[0]!;
+  expect(state.settling?.[path]).toBe(local.id);
+  const restart=structuredClone(state);
+  restart.seen={};
+  await apply(files,restart,local,new Uint8Array(),undefined,undefined,true);
+  expect(restart.known[path]?.id).toBe(event.id);
+  expect(restart.known[path]?.missing).toBeUndefined();
+  expect(restart.settling).toEqual({});
+  expect(disk.get(path)).toEqual(data);
+});

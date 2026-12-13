@@ -94,7 +94,7 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
     private fun clearTransaction() {
         check(log.edit().remove(tree.toString()).commit())
     }
-    private fun recover() {
+    private fun recover(verified:Uri?=null) {
         val json=log.getString(tree.toString(),null) ?:return
         val tx=JSONObject(json)
         val parent=Uri.parse(tx.getString("parent"))
@@ -108,7 +108,7 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
         clearTransaction()
         if(old!=null && target!=null){
             val unchanged=tx.has("preimage") && runCatching {
-                hash(target.uri)==tx.getString("hash") && hash(old.uri)==tx.getString("preimage")
+                (target.uri==verified || hash(target.uri)==tx.getString("hash")) && hash(old.uri)==tx.getString("preimage")
             }.getOrDefault(false)
             if(!unchanged || !runCatching { D.deleteDocument(resolver,old.uri) }.getOrDefault(false))
                 archiveToTrash(parent,old.uri,tx.getString("name"))
@@ -192,7 +192,7 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
             } finally { recover() }
             return null
         }
-        check(old?.let {hash(it.uri)}==expected)
+        check((old==null)==(expected==null) && old?.dir!=true)
         require(op=="write")
         val raw=Base64.decode(requireNotNull(data),Base64.DEFAULT)
         check(raw.size<=64*1024*1024)
@@ -200,6 +200,7 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
         val digest=MessageDigest.getInstance("SHA-256").digest(raw).joinToString("") { "%02x".format(it) }
         val tx=JSONObject().put("parent",parent.toString()).put("name",name).put("temp",temp).put("backup",backup).put("hash",digest).put("preimage",expected)
         check(log.edit().putString(tree.toString(),tx.toString()).commit())
+        var verified:Uri?=null
         try {
             val staged=create(parent,temp,"application/octet-stream")
             requireNotNull(resolver.openFileDescriptor(staged,"w")).let { fd ->
@@ -207,14 +208,15 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
             }
             check(hash(staged)==digest)
             val current=children(parent).singleOrNull { it.name==name }
-            check(current?.let {hash(it.uri)}==expected)
+            check(current?.uri==old?.uri && current?.let {hash(it.uri)}==expected)
             if(current!=null){
                 val saved=rename(parent,current.uri,backup)
                 check(hash(saved)==expected)
             }
-            rename(parent,staged,name)
-            check(children(parent).any { it.name==name && hash(it.uri)==digest })
-        } finally { recover() }
+            val installed=rename(parent,staged,name)
+            check(hash(installed)==digest)
+            verified=installed
+        } finally { recover(verified) }
         return null
     }
 }

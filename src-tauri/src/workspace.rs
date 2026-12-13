@@ -284,9 +284,16 @@ pub async fn workspace_io(app:tauri::AppHandle,op:String,path:String,data:Option
                 stage.write_all(&raw).map_err(failure)?;
                 drop(raw);
                 stage.as_file().sync_all().map_err(failure)?;
-                check(&p,expected.as_deref())?;
                 let install=||stage.persist_noclobber(&p).map(|_|()).map_err(failure);
-                if expected.is_some(){retain_before_change(&base,&p,expected.as_deref(),|saved|check(saved,expected.as_deref()),install)?;}else{install()?;}
+                if let Some(hash)=expected.as_deref(){
+                    // The caller checked the live path. Verify the actual inode
+                    // after the reversible rename and again before unlinking it.
+                    if !fs::symlink_metadata(&p).map_err(failure)?.is_file(){return Err("workspaceChanged".into())}
+                    retain_before_change(&base,&p,Some(hash),|saved|check(saved,Some(hash)),install)?;
+                }else{
+                    check(&p,None)?;
+                    install()?;
+                }
                 Ok(Value::Null)
             },
             _=>Err("invalidOperation".into())
@@ -323,6 +330,19 @@ mod recovery_tests{
             assert_eq!(child(&root,path),Err("unsupportedPath".into()));
         }
         assert!(child(&root,"nested/note.md").is_ok());
+    }
+
+    #[test]
+    fn changed_preimage_is_restored_before_install(){
+        let directory=tempfile::tempdir().unwrap();
+        let base=directory.path().canonicalize().unwrap();
+        let file=base.join("edit");
+        fs::write(&file,b"local edit").unwrap();
+        let expected=format!("{:x}",Sha256::digest(b"before"));
+        let result=retain_before_change(&base,&file,Some(&expected),|saved|check(saved,Some(&expected)),
+            ||panic!("unexpected replacement"));
+        assert_eq!(result,Err("workspaceChanged".to_string()));
+        assert_eq!(fs::read(file).unwrap(),b"local edit");
     }
 
     #[test]

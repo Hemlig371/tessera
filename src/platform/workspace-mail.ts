@@ -21,8 +21,8 @@ export async function sendWorkspacePacket(account:MailAccount,workspaceId:string
   else await invoke('sync_mail_send',{args});
 }
 
-export async function fetchWorkspacePage(account:MailAccount,afterUid:number,sessionId?:string) {
-  const args = {...account,sessionId,afterUid,limit:16};
+export async function fetchWorkspacePage(account:MailAccount,afterUid:number,sessionId?:string,limit=16) {
+  const args = {...account,sessionId,afterUid,limit};
   return Capacitor.getPlatform()==='android' ? android.fetch(args) : invoke<Page>('sync_mail_fetch',{args});
 }
 export async function closeMailSession(sessionId:string){

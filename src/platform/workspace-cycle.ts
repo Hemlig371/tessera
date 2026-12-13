@@ -1,7 +1,8 @@
+import {rebuild} from './causal-history';
 import {loadHistory} from './journal-history';
 import {stagedMail} from './staged-mail';
 import {compactJournal,readLocalJournal,readJournal,trackJournal,type MailFailure} from './workspace-journal';
-import {apply,reconcile,type ApplyIntent,type Operation,checkFileBody,type IncomingBody,applyDeferredRemovals,collect,digest,hasLocalChanges,safePath,scan,type Packet} from '../core/folder-sync';
+import {apply,reconcile,type Restore,type ApplyIntent,type Operation,checkFileBody,type IncomingBody,applyDeferredRemovals,collect,digest,hasLocalChanges,safePath,scan,type Packet} from '../core/folder-sync';
 import {parseSyncInvitation} from '../core/sync-pairing';
 import {currentMailFormat,importWorkspaceKey,InvalidMailPacket,mailFormats,type MailFormat} from '../core/mail-packet';
 import {partSizes,packetBytes,sendBatch} from '../core/mail-batch';
@@ -126,7 +127,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
     await clearMailCache(db,mailCache);
     const previous=await readJournal(db,prefix);
     journalReady=true;
-    const {state,save,resetInvalidMail}=trackJournal(db,prefix,previous??{device:crypto.randomUUID(),known:{},seen:{},cursor:0,validity:null},!!previous);
+    const {state,save,resetInvalidMail}=trackJournal(db,prefix,previous??{rebuilt:true,device:crypto.randomUUID(),known:{},seen:{},cursor:0,validity:null},!!previous);
     state.incomplete??={};
     const incomplete=state.incomplete;
     state.waiting??={};
@@ -149,6 +150,33 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       if(await reconcile(files,state,pendingApply))retire(event,true);
       await commit();
     }
+    if(state.rebuilt!==true){
+      progress('Проверка входящих писем');
+      await rebuild(db,prefix,state,after=>fetchWorkspacePage(account,after,sessionId),async item=>{
+        const format=formats.get(item.source);
+        if(!format)return [];
+        try{return (await readMessage(item,key,format)).packets;}
+        catch(error){if(isInvalidMailPacket(error))return [];throw error;}
+      },save);
+    }
+    const restore:Restore=async(t,path)=>{
+      if(!t.mail||t.mail.validity!==state.validity)return;
+      let bytes:Uint8Array<ArrayBuffer>|undefined;
+      for(const [part,uid] of t.mail.uids.entries()){
+        if(!uid)return;
+        const page=await fetchWorkspacePage(account,uid-1,sessionId,1);
+        if(page.uidValidity!==state.validity)return;
+        const item=page.messages.find(m=>m.uid===uid);
+        const format=item&&formats.get(item.source);
+        if(!item||!format)return;
+        const packet=(await readMessage(item,key,format)).packets.find(p=>p.event.id===t.id&&p.event.path===path&&p.part===part);
+        if(!packet||packet.event.hash!==t.hash||packet.count!==t.mail.uids.length||packet.event.size>limit)return;
+        bytes??=new Uint8Array(packet.event.size);
+        const size=packet.partSize??partSizes[format];
+        bytes.set(packetBytes(packet,size),part*size);
+      }
+      return bytes;
+    };
     const active=new Set(Object.keys(waiting).map(id=>prefix+':waiting:'+id));
     for(const [transfer,parts] of Object.entries(incomplete))
       for(const part of parts)active.add(prefix+':'+transfer+':'+part);
@@ -179,6 +207,16 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       });
       sent+=batch.length;
     },save,paths=>loadHistory(db,prefix,state,[],paths));
+    const settling=Object.keys(state.settling??{});
+    if(settling.length)await loadHistory(db,prefix,state,[],settling.filter(path=>!state.known[path]));
+    for(const path of settling){
+      const current=state.known[path];
+      if(!current?.origin||state.settling?.[path]!==current.id||initialIgnore(path))continue;
+      const event:Operation={...current.origin,path,id:current.id,hash:current.hash,time:current.modifiedMs,
+        op:current.deleted?'remove':'file',size:0};
+      record(await apply(files,state,event,new Uint8Array(),prepare,restore,true));
+      await commit();
+    }
     await loadHistory(db,prefix,state,Object.values(state.deferredRemovals??{}));
     const policy=JSON.stringify([rules,limit]);
     if(state.policy!==policy){state.cursor=0;state.policy=policy;await save();}
@@ -308,7 +346,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
         }
       }
       progress('Получение пакета');
-      const outcome=await apply(files,state,event,bytes,prepare);
+      const outcome=await apply(files,state,event,bytes,prepare,restore);
       const waitingKey=prefix+':waiting:'+event.id;
       if(outcome==='deferred'){
         if(!waiting[event.id]){
@@ -324,7 +362,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       // the same transaction. Flush before cleanup, deferred work or exit.
       state.pendingApply=undefined;
       if(stagedKeys.length||packet.count!==1||event.path==='.tesseraignore')await save();
-      if(event.path!=='.tesseraignore')await applyDeferredRemovals(files,state,ignore,record,commit,prepare);
+      if(event.path!=='.tesseraignore')await applyDeferredRemovals(files,state,ignore,record,commit,prepare,restore);
       for(const stagedKey of stagedKeys)await staging.remove(stagedKey);
     }
     // Discover incoming rules before materializing any other files from this mailbox snapshot.
@@ -378,7 +416,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       if(cached)await storeValue(db,mailCache+cursor,'delete');
     }
     decoded.clear();
-    await applyDeferredRemovals(files,state,ignore,record,commit,prepare);
+    await applyDeferredRemovals(files,state,ignore,record,commit,prepare,restore);
     let appliedFromQueue:boolean;
     do{
       appliedFromQueue=false;

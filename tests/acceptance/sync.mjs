@@ -97,6 +97,7 @@ async function device(name,oneShot){
     assert.equal(cmd,'workspace_io');
     const path=join(dir,arg.path);
     switch(arg.op){
+    case 'recoverParent': return;
     case 'current': return dir;
     case 'kind': {
       try{return (await stat(path)).isDirectory()?'dir':'file';}
@@ -107,6 +108,7 @@ async function device(name,oneShot){
       const excluded=JSON.parse(arg.data??'[]').map(pattern=>new RegExp(pattern,'u'));
       async function walk(prefix){
         for(const name of await readdir(join(dir,prefix))){
+          if(name==='.tessera-trash')continue;
           const p=prefix+name;
           if(excluded.some(pattern=>pattern.test(p)))continue;
           const info=await stat(join(dir,p));
@@ -135,17 +137,18 @@ async function device(name,oneShot){
     case 'rmdir': await rmdir(path);return;
     case 'mkdir': await mkdir(path,{recursive:true}); return;
     case 'write':
+    case 'removeCopied':
     case 'remove':{
       const old=await readFile(path).catch(()=>null);
       assert.equal(old?createHash('sha256').update(old).digest('hex'):null,arg.expected);
-      if(arg.op==='remove')await unlink(path);
+      if(arg.op!=='write')await unlink(path);
       else{await mkdir(dirname(path),{recursive:true});await writeFile(path,Buffer.from(arg.data,'base64'));}
       return;
     }}
     throw Error('Unknown operation');
   });
   await page.addInitScript(()=>window.__TAURI_INTERNALS__={invoke:(cmd,args)=>window.nativeInvoke(cmd,args)});
-  if(performanceMode)await page.addInitScript(installCounters);
+  if(performanceMode||process.argv.includes('--upgrade'))await page.addInitScript(installCounters);
   await page.goto('http://127.0.0.1:'+server.address().port);
   if(!oneShot){
     await page.getByLabel('Почтовый адрес').fill('test@mail.ru');
@@ -195,7 +198,8 @@ async function journalSnapshot(page){
           }
           const staged=keys.result.filter(key=>Array.isArray(key)&&key[0].endsWith(':staged-mail'));
           const history=keys.result.flatMap((key,i)=>Array.isArray(key)&&key[0]===prefix+':history'?[[...key,values.result[i]]]:[]);
-          resolve({snapshot,known,history,deltas:deltas.length,mapDeltas:deltas.filter(row=>'map' in row).length,
+          const temporaryParents=keys.result.filter(k=>typeof k==='string'&&k.startsWith(prefix+':rebuild:')).length;
+          resolve({snapshot,known,history,temporaryParents,deltas:deltas.length,mapDeltas:deltas.filter(row=>'map' in row).length,
             stagedBodies:staged.filter(key=>key[1]==='body').length,
             stagedSlots:staged.filter(key=>key[1]==='slot').length});
         };
@@ -473,8 +477,9 @@ async function applyRecovery(){
     for(const d of [b,c]){
       const {known,history}=await journalSnapshot(d.page);
       assert.deepEqual(known,expected);
-      assert.deepEqual(await readdir(d.dir),await readdir(a.dir));
-      for(const path of await readdir(a.dir))assert.deepEqual(await readFile(join(d.dir,path)),await readFile(join(a.dir,path)));
+      const working=async dir=>(await readdir(dir)).filter(name=>name!=='.tessera-trash');
+      assert.deepEqual(await working(d.dir),await working(a.dir));
+      for(const path of await working(a.dir))assert.deepEqual(await readFile(join(d.dir,path)),await readFile(join(a.dir,path)));
       const deleted=rows=>rows.filter(([,map])=>map==='known').map(([, ,k,v])=>[k,v.id]).sort();
       assert.deepEqual(deleted(history),deleted((await journalSnapshot(a.page)).history));
     }
@@ -660,6 +665,10 @@ async function runRegression(){
   assert.match(await sync(left),/Конфликтов: 1/);
   for(const d of [left,right]){
     const notes=(await readdir(d.dir)).filter(p=>p.endsWith('.md'));
+    assert.deepEqual(notes,['note.md']);
+    const copies=(await readdir(join(d.dir,'.tessera-trash'))).filter(p=>/^note \(conflict [a-f0-9]{12}\)\.md$/.test(p));
+    assert.equal(copies.length,1);
+    notes.push(join('.tessera-trash',copies[0]));
     assert.deepEqual((await Promise.all(notes.map(p=>readFile(join(d.dir,p),'utf8')))).sort(),['pc offline','phone offline']);
   }
   await rmdir(join(right.dir,'empty'));await unlink(join(right.dir,'budget.csv'));await sync(right);
@@ -922,8 +931,113 @@ async function runRegression(){
   }
   console.log('UI sync regression scenarios passed.');
 }
+async function upgrade(){
+  const legacy=process.env.TESSERA_LEGACY_DIST;
+  assert.ok(legacy,'Set TESSERA_LEGACY_DIST to a built 1.3.0 dist directory');
+  async function old(name){
+    const d=await device(name);
+    await d.page.route('**/*',route=>{
+      const path=new URL(route.request().url()).pathname;
+      return route.fulfill({path:join(legacy,path==='/'?'index.html':path)});
+    });
+    await d.page.reload();
+    await d.page.getByLabel('Почтовый адрес').fill('test@mail.ru');
+    await d.page.getByLabel('Пароль приложения').fill('local-test-only');
+    return d;
+  }
+  const a=await old('legacy'),b=await old('upgraded');
+  await a.page.getByRole('button',{name:'Создать ключ'}).click();
+  const key=await a.page.getByLabel('Ключ пространства').inputValue();
+  await b.page.getByLabel('Ключ пространства').fill(key);
+  for(let i=0;i<18;i++){
+    await writeFile(join(a.dir,'note'),String(i));
+    await sync(a);
+  }
+  await sync(b);
+  const edit=async(d,value,time)=>{
+    await writeFile(join(d.dir,'note'),value);
+    await utimes(join(d.dir,'note'),time,time);
+    await sync(d);
+  };
+  await edit(a,'branch',800);
+  await edit(b,'winner',1000);
+  const conflict=(await readdir(b.dir)).find(p=>p.includes('(conflict '));
+  assert.ok(conflict);
+  const before=await journalSnapshot(b.page);
+  const count=messages.length;
+  await b.page.unrouteAll();
+  await b.page.reload();
+  await b.page.getByRole('heading',{name:'Рабочая папка'}).waitFor();
+  b.fetches.length=0;
+  failFetchAfter=16;
+  b.startMetrics();
+  await b.page.evaluate(()=>{window.syncPerformance={};});
+  const counters=()=>b.page.evaluate(()=>window.syncPerformance);
+  const start=globalThis.performance.now();
+  assert.match(await syncStatus(b),/Почтовый сервер не ответил вовремя/);
+  const partial=globalThis.performance.now()-start;
+  assert.deepEqual(b.fetches,[0,16]);
+  const first=await counters();
+  const partialIndex=(await journalSnapshot(b.page)).temporaryParents;
+  assert.ok(partialIndex>0);
+  failFetchAfter=Infinity;
+  await b.page.reload();
+  await b.page.getByRole('heading',{name:'Рабочая папка'}).waitFor();
+  await b.page.evaluate(()=>{window.syncPerformance={};});
+  const resume=globalThis.performance.now();
+  await sync(b);
+  const elapsed=partial+globalThis.performance.now()-resume;
+  assert.deepEqual(b.fetches,[0,16,16,count]);
+  const metrics=b.finishMetrics();
+  const second=await counters();
+  assert.equal(first.decrypt.calls+second.decrypt.calls,count);
+  for(const name of ['write','remove','mkdir','rmdir','sync_mail_send'])assert.equal(metrics.calls[name]??0,0);
+  assert.equal(messages.length,count);
+  const after=await journalSnapshot(b.page);
+  assert.equal(after.temporaryParents,0);
+  assert.equal(after.known.note.id,before.known.note.id);
+  const extraBytes=Buffer.byteLength(JSON.stringify(after.known))-Buffer.byteLength(JSON.stringify(before.known));
+  assert.equal(await readFile(join(b.dir,conflict),'utf8'),'branch');
+  b.fetches.length=0;
+  await b.page.evaluate(()=>{window.syncPerformance={};});
+  const idle=globalThis.performance.now();
+  await sync(b);
+  console.log(JSON.stringify({letters:count,partialIndex,extraBytes,elapsed,idle:globalThis.performance.now()-idle,metrics,first,second,quiet:await counters(),
+    payloadChars:messages.reduce((n,m)=>n+m.payload.length,0)}));
+  assert.deepEqual(b.fetches,[count]);
+  // A user can edit a legacy copy. Fetch only the exact authenticated
+  // revision and never overwrite that user's changes.
+  await writeFile(join(b.dir,conflict),'private');
+  b.fetches.length=0;
+  const saved=messages[18];
+  messages[18]={...saved,invalid:true};
+  await writeFile(join(b.dir,'note'),'backwards');
+  await utimes(join(b.dir,'note'),500,500);
+  assert.match(await syncStatus(b),/Обмен не завершён/);
+  assert.equal(await readFile(join(b.dir,'note'),'utf8'),'backwards');
+  assert.equal(b.fetches[0],18);
+  messages[18]=saved;
+  const sent=messages.length;
+  await b.page.reload();
+  await sync(b);
+  assert.equal(messages.length,sent);
+  assert.equal(await readFile(join(b.dir,'note'),'utf8'),'branch');
+  assert.equal(await readFile(join(b.dir,conflict),'utf8'),'private');
+  await writeFile(join(b.dir,'new.txt'),'new client');
+  await sync(b);
+  await sync(a);
+  assert.equal(await readFile(join(a.dir,'new.txt'),'utf8'),'new client');
+  await writeFile(join(a.dir,'old.txt'),'old client');
+  await sync(a);
+  await sync(b);
+  assert.equal(await readFile(join(b.dir,'old.txt'),'utf8'),'old client');
+}
+
 try{
-  if(process.argv.includes('--apply-recovery')){
+  if(process.argv.includes('--upgrade')){
+    await upgrade();
+    console.log('Mixed-version upgrade passed.');
+  }else if(process.argv.includes('--apply-recovery')){
     await applyRecovery();
     console.log('Incoming apply recovery passed.');
   }else if(process.argv.includes('--journal-replay')){

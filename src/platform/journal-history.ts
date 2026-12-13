@@ -10,7 +10,7 @@ const key=(prefix:string,section:Section,id:string)=>[space(prefix),section,id];
 
 // Keep a single transaction alive without queuing a whole migration or
 // retaining thousands of simultaneous request results.
-function batches(requests:Generator<IDBRequest>,done:()=>void=()=>{}){
+export function batches(requests:Generator<IDBRequest>,done:()=>void=()=>{}){
   function next(){
     for(let i=1;i<=128;i++){
       const request=requests.next();
@@ -101,7 +101,7 @@ export function clearFailures(store:IDBObjectStore,prefix:string){
 // Hydration bypasses the Proxy's mutation tracker. Only exact matches for
 // requested IDs enter the in-memory state, never entire buckets.
 export async function loadHistory(db:IDBDatabase,prefix:string,state:Journal,
-  events:readonly Operation[],paths:readonly string[]=[]){
+  events:readonly Operation[],paths:readonly string[]=[],metadataOnly=false){
   const missing=new Set(paths);
   const groups=new Map<string,Set<string>>();
   const obsolete=new Set<string>();
@@ -117,7 +117,7 @@ export async function loadHistory(db:IDBDatabase,prefix:string,state:Journal,
     if(event.base)need(event.base);
     for(const id of event.supersedes??[])need(id);
     if(!state.known[event.path])missing.add(event.path);
-    if(event.op==='file'&&!state.obsolete?.[event.id]&&!state.seen[event.id])obsolete.add(event.id);
+    if(!metadataOnly&&event.op==='file'&&!state.obsolete?.[event.id]&&!state.seen[event.id])obsolete.add(event.id);
   }
   if(!missing.size&&!groups.size&&!obsolete.size)return;
   await new Promise<void>((resolve,reject)=>{

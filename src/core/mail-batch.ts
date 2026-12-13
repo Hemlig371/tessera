@@ -1,5 +1,5 @@
 import {b64,un64,type Packet,type Transfer} from './folder-sync';
-import {currentMailFormat,packetLimit,preparePacket,encryptPacket,wireOverhead} from './mail-packet';
+import {currentMailFormat,packetLimit,prepareSegments,encryptPacket,wireOverhead} from './mail-packet';
 
 export const partSizes={2:240*1024,3:1536*1024,4:2560*1024,5:2560*1024};
 const batchPartSize=partSizes[currentMailFormat];
@@ -12,7 +12,11 @@ const encoder=new TextEncoder();
 function serialize(metadata:string,part:number,count:number,body:string,partSize?:number){
   const head=encoder.encode(`{"event":${metadata},"part":${part},"count":${count},"body":"`);
   const tail=partSize===undefined?'"}':`","partSize":${partSize}}`;
-  return {head,body,tail,length:head.length+body.length+tail.length};
+  const bytes=new Uint8Array(head.length+body.length+tail.length);
+  bytes.set(head);
+  encoder.encodeInto(body,bytes.subarray(head.length));
+  encoder.encodeInto(tail,bytes.subarray(head.length+body.length));
+  return bytes;
 }
 
 export function mailSize(wireBytes:number){
@@ -37,6 +41,7 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
   }
   const maxBody=mailSize(low+wireOverhead)<=limit?low:-1;
   const prefix=encoder.encode('{"packets":[');
+  const comma=encoder.encode(',');
   const suffix=encoder.encode(']}');
   const overhead=prefix.length+suffix.length-1;
   type Serialized={content:ReturnType<typeof serialize>;receipt:OutgoingPart;prepared?:Uint8Array<ArrayBuffer>};
@@ -45,20 +50,17 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
     if(length>packetLimit)return;
     const one=end===start+1?packets[start]:undefined;
     if(one?.prepared)return one.prepared;
-    const data=new Uint8Array(length);
-    data.set(prefix);
-    let offset=prefix.length;
+    // Share immutable packet bytes across size probes. Only the raw fallback
+    // needs a contiguous copy of this candidate.
+    const segments=[prefix];
     for(let i=start;i<end;i++){
-      if(i!==start)data[offset++]=44;
-      const content=packets[i]!.content;
-      data.set(content.head,offset);
-      encoder.encodeInto(content.body,data.subarray(offset+content.head.length));
-      encoder.encodeInto(content.tail,data.subarray(offset+content.head.length+content.body.length));
-      offset+=content.length;
+      if(i!==start)segments.push(comma);
+      segments.push(packets[i]!.content);
     }
-    data.set(suffix,offset);
-    return preparePacket(data,maxBody);
+    segments.push(suffix);
+    return prepareSegments(segments,maxBody);
   }
+  const empty=new Uint8Array();
   let estimate:number|undefined;
   async function sendGrouped(packets:readonly Serialized[]){
     const offsets=[0];
@@ -100,7 +102,7 @@ export async function sendBatch(key:CryptoKey,batch:readonly Transfer[],
       estimate=size(fit);
       // Probes never revisit the selected range. Release the bodies before encryption.
       for(let i=start;i<fit;i++){
-        packets[i]!.content.body='';
+        packets[i]!.content=empty;
         delete packets[i]!.prepared;
       }
       const wire=await encryptPacket(key,payload);

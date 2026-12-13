@@ -17,24 +17,39 @@ const currentMagic = encoder.encode('TESSERA'+currentMailFormat);
 const tagSize = 16;
 export const wireOverhead = currentMagic.length + ivSize + tagSize + 1;
 
-function chunks(bytes: Uint8Array<ArrayBuffer>) {
-  let position = 0;
-  return new ReadableStream<Uint8Array<ArrayBuffer>>({
+type Bytes = Uint8Array<ArrayBuffer>;
+
+function chunks(segments: readonly Bytes[]) {
+  let index = 0, position = 0;
+  return new ReadableStream<Bytes>({
     pull(controller) {
-      // Bound each write so cancellation does not leave a whole candidate in the stream.
-      const end = Math.min(position + 64 * 1024, bytes.length);
-      controller.enqueue(bytes.subarray(position, end));
-      position = end;
-      if (position === bytes.length) controller.close();
+      while (index < segments.length) {
+        const bytes = segments[index]!;
+        if (position < bytes.length) {
+          // Bound each write even when a probe is cancelled early.
+          const end = Math.min(position + 64 * 1024, bytes.length);
+          controller.enqueue(bytes.subarray(position, end));
+          position = end;
+          return;
+        }
+        index++;
+        position = 0;
+      }
+      controller.close();
     }
   });
 }
 
-export async function preparePacket(bytes: Uint8Array<ArrayBuffer>, maxBody = packetLimit) {
-  if (bytes.length > packetLimit) throw new Error('Packet too large');
-  const gzipLimit = Math.min(maxBody, bytes.length - 1);
+export function preparePacket(bytes: Bytes, maxBody = packetLimit) {
+  return prepareSegments([bytes], maxBody);
+}
+
+export async function prepareSegments(segments: readonly Bytes[], maxBody: number) {
+  const size = segments.reduce((n, segment) => n + segment.length, 0);
+  if (size > packetLimit) throw new Error('Packet too large');
+  const gzipLimit = Math.min(maxBody, size - 1);
   if (gzipLimit >= 0) {
-    const reader = chunks(bytes).pipeThrough(new CompressionStream('gzip')).getReader();
+    const reader = chunks(segments).pipeThrough(new CompressionStream('gzip')).getReader();
     const parts: Uint8Array[] = [];
     let length = 0;
     for (;;) {
@@ -58,9 +73,13 @@ export async function preparePacket(bytes: Uint8Array<ArrayBuffer>, maxBody = pa
       parts.push(item.value);
     }
   }
-  if (bytes.length > maxBody) return;
-  const payload = new Uint8Array(1 + bytes.length);
-  payload.set(bytes, 1);
+  if (size > maxBody) return;
+  const payload = new Uint8Array(1 + size);
+  let offset = 1;
+  for (const segment of segments) {
+    payload.set(segment, offset);
+    offset += segment.length;
+  }
   return payload;
 }
 
@@ -92,7 +111,7 @@ export async function openPacket(key: CryptoKey, wire: Uint8Array<ArrayBuffer>, 
   }, key, wire.subarray(start)));
   if (decrypted[0] === 0) return decrypted.subarray(1);
   if (decrypted[0] !== 1) throw new InvalidMailPacket('Invalid compression');
-  const reader = chunks(decrypted.subarray(1)).pipeThrough(new DecompressionStream('gzip')).getReader();
+  const reader = chunks([decrypted.subarray(1)]).pipeThrough(new DecompressionStream('gzip')).getReader();
   const parts: Uint8Array[] = [];
   let length = 0;
   while (true) {

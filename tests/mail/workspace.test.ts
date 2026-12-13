@@ -1,7 +1,7 @@
 import {randomBytes} from 'node:crypto';
 import {gzipSync,gunzipSync} from 'node:zlib';
 import {expect,it,vi} from 'vitest';
-import {importWorkspaceKey,openPacket,preparePacket,sealPacket} from '../../src/core/mail-packet';
+import {importWorkspaceKey,openPacket,preparePacket,prepareSegments,sealPacket} from '../../src/core/mail-packet';
 import {mailAccount} from '../../src/core/mail-account';
 import {mailSize,mailSizeLimit,packetBytes,sendBatch} from '../../src/core/mail-batch';
 import {digest,type Operation,type Packet} from '../../src/core/folder-sync';
@@ -111,4 +111,37 @@ it('stops feeding gzip once the MIME body budget is exceeded',async()=>{
     expect(inputBytes).toBeGreaterThan(64*1024);
     expect(inputBytes).toBeLessThan(input.length/2);
   }finally{vi.unstubAllGlobals();}
+});
+
+it('preserves selected payloads across failed larger probes and subsequent groups',async()=>{
+  const key=await importWorkspaceKey(crypto.getRandomValues(new Uint8Array(32)));
+  const bytes=Uint8Array.from(randomBytes(360_000));
+  const event:Operation={op:'file',id:crypto.randomUUID(),device:crypto.randomUUID(),path:'parts.bin',
+    base:null,hash:await digest(bytes),time:1,size:bytes.length};
+  const limit=96*1024;
+  const messages:Uint8Array<ArrayBuffer>[]=[];
+  await sendBatch(key,[{event,bytes}],async wire=>{messages.push(wire);},limit);
+  const restored=new Uint8Array(bytes.length);
+  let next=0;
+  expect(messages.length).toBeGreaterThan(2);
+  for(const wire of messages){
+    expect(mailSize(wire.length)).toBeLessThanOrEqual(limit);
+    const {packets}=JSON.parse(new TextDecoder().decode(await openPacket(key,wire))) as {packets:Packet[]};
+    for(const packet of packets){
+      expect(packet.event).toEqual(event);
+      expect(packet.part).toBe(next++);
+      const size=packet.partSize!;
+      restored.set(packetBytes(packet,size),packet.part*size);
+    }
+  }
+  expect(await digest(restored)).toBe(event.hash);
+});
+
+it('preserves raw fallback, gzip and size checks across segment boundaries',async()=>{
+  for(const input of [Uint8Array.of(42,0,9),new Uint8Array(180_000).fill(23)]){
+    const segments=[input.subarray(0,1),new Uint8Array(),input.subarray(1)];
+    const expected=await preparePacket(input);
+    expect(await prepareSegments(segments,input.length)).toEqual(expected);
+    expect(await prepareSegments(segments,expected!.length-2)).toBeUndefined();
+  }
 });

@@ -3,7 +3,7 @@ import {stagedMail} from './staged-mail';
 import {compactJournal,readLocalJournal,readJournal,trackJournal,type MailFailure} from './workspace-journal';
 import {apply,reconcile,type ApplyIntent,type Operation,checkFileBody,type IncomingBody,applyDeferredRemovals,collect,digest,hasLocalChanges,safePath,scan,type Packet} from '../core/folder-sync';
 import {parseSyncInvitation} from '../core/sync-pairing';
-import {currentMailFormat,importWorkspaceKey,InvalidMailPacket,mailFormats,type MailFormat} from '../core/mail-packet';
+import {currentMailFormat,importWorkspaceKey,InvalidMailPacket,type MailFormat} from '../core/mail-packet';
 import {partSizes,packetBytes,sendBatch} from '../core/mail-batch';
 import type {MailAccount} from '../core/mail-account';
 import {files} from './folder-files';
@@ -43,16 +43,15 @@ function validate(p:Packet,format:MailFormat){
     (e.supersedes!==undefined&&(e.op!=='file'||!Array.isArray(e.supersedes)||e.supersedes.some(id=>
       typeof id!=='string'||!uuid.test(id)||id===e.id||id===e.base)))||
     (e.op==='file'?!/^[0-9a-f]{64}$/.test(e.hash):e.size!==0)||
-    (p.partSize!==undefined&&(format<5||p.count===1||!Number.isInteger(size)||size<1024||size>partSizes[format]))||
-    ((format===2||p.count!==1)&&p.count!==Math.max(1,Math.ceil(e.size/size)))||
+    (p.partSize!==undefined&&(p.count===1||!Number.isInteger(size)||size<1024||size>partSizes[format]))||
+    (p.count!==1&&p.count!==Math.max(1,Math.ceil(e.size/size)))||
     !Number.isInteger(p.part)||p.part<0||p.part>=p.count||typeof p.body!=='string')throw Error('invalidPacket');
 }
 function workspaceSource(fingerprint:string){
   return [fingerprint.slice(0,8),fingerprint.slice(8,12),fingerprint.slice(12,16),fingerprint.slice(16,20),fingerprint.slice(20,32)].join('-');
 }
 function transferKey(id:string,format:MailFormat,partSize?:number){
-  if(format===2)return id;
-  return id+(format===3?':batch':':batch-v'+format)+(partSize===undefined?'':':'+partSize);
+  return id+':batch-v'+format+(partSize===undefined?'':':'+partSize);
 }
 function journalKey(folder:string,account:MailAccount,fingerprint:string){
   return digest(encoder.encode(JSON.stringify([folder,account.address.toLowerCase(),fingerprint,...(account.mailboxId?[account.mailboxId]:[])])));
@@ -69,10 +68,9 @@ type DecodedMail={packets:Packet[];rawSize:number;bytes:Map<Packet,IncomingBody>
 async function readMessage(item:Item,key:CryptoKey,format:MailFormat):Promise<DecodedMail>{
   const raw=await decryptMailItem(item,key,format);
   const decoded=JSON.parse(decoder.decode(raw));
-  const packets:Packet[]=format===2?[decoded]:decoded?.packets;
+  const packets:Packet[]=decoded?.packets;
   if(!Array.isArray(packets)||!packets.length)throw Error('invalidPacket');
   for(const packet of packets)validate(packet,format);
-  if(format<5&&packets.length>1&&packets.some(packet=>packet.count!==1))throw Error('invalidPacket');
   return {packets,rawSize:raw.byteLength,bytes:new Map()};
 }
 function decodedCache(){
@@ -100,7 +98,12 @@ function decodedCache(){
     entries.set(item.uid,{item,format,decoded,size});
     used+=size;
   }
-  return {get,forget,put,canKeepBodies,clear(){entries.clear();used=0;}};
+  function checked(uid:number,index:number){
+    const mail=entries.get(uid)?.decoded;
+    const packet=mail?.packets[index];
+    return packet&&mail?.bytes.get(packet);
+  }
+  return {get,forget,put,checked,canKeepBodies,clear(){entries.clear();used=0;}};
 }
 function isInvalidMailPacket(error:unknown){
   return error instanceof InvalidMailPacket||error instanceof SyntaxError||
@@ -111,12 +114,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
   progress:(s:string)=>void){
   const raw=parseSyncInvitation(invitation), key=await importWorkspaceKey(raw);
   const fingerprint=await digest(raw);
-  const formats=new Map<string,MailFormat>();
-  for(const format of mailFormats){
-    const source=workspaceSource(format===2?fingerprint:await digest(encoder.encode('tessera-batch-v'+format+':'+fingerprint)));
-    formats.set(source,format);
-  }
-  const batchSource=[...formats.entries()].find(([,format])=>format===currentMailFormat)![0];
+  const batchSource=workspaceSource(await digest(encoder.encode('tessera-batch-v'+currentMailFormat+':'+fingerprint)));
   const prefix=await journalKey(folder,account,fingerprint);
   const db=await openStore();
   const mailCache=prefix+':mail-page:';
@@ -153,7 +151,6 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
     for(const [transfer,parts] of Object.entries(incomplete))
       for(const part of parts)active.add(prefix+':'+transfer+':'+part);
     await staging.prune(active);
-    if(!state.headerScan){state.cursor=0;state.headerScan=true;}
     await save();
     let sent=0;
     const applied={updated:0,removed:0,conflict:0};
@@ -186,6 +183,26 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
     let excluded=skipped;
     const invalid=new Map<number,MailFailure>();
     const decoded=decodedCache();
+    // Only metadata survives discovery here. The verified final body must
+    // still be in the existing bounded decoder when the first event arrives.
+    type Chain={events:Operation[];uid:number;index:number};
+    const chains=new Map<string,Chain|null>();
+    let budget=4096;
+    function observe({event:e,count}:Packet,uid:number,index:number){
+      if(budget<=0)return;
+      if(--budget===0){chains.clear();return;}
+      const path=e.path;
+      const row=chains.get(path);
+      if(row===null)return;
+      if(e.op!=='file'||count!==1||e.supersedes?.length||e.size>limit||path==='.tesseraignore'||
+        (row&&row.events.at(-1)!.id!==e.base)){
+        chains.set(path,null);
+        return;
+      }
+      const events=row?.events??[];
+      events.push(e);
+      chains.set(path,{events,uid,index});
+    }
     async function stagedMessage(item:Item,format:MailFormat){
       const existing=decoded.get(item,format);
       if(existing)return existing;
@@ -200,13 +217,13 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
         if(applying){state.invalidMail??={};state.invalidMail[uid]=reason;}
       }
       for(const {uid,source} of page.invalidMessages??[]){
-        if(uid<=boundary&&(!source||formats.has(source)))reject(uid,'invalidMessage');
+        if(uid<=boundary&&(!source||source===batchSource))reject(uid,'invalidMessage');
       }
       const processed=new Set<Item>();
       for(const item of page.messages){
         if(item.uid>boundary)continue;
-        const format=formats.get(item.source);
-        if(format===undefined)continue;
+        if(item.source!==batchSource)continue;
+        const format=currentMailFormat;
         if(cached&&invalid.has(item.uid)){
           reject(item.uid,'invalidPacket');
           continue;
@@ -223,6 +240,7 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
                 :packetBytes(packet,packet.partSize??partSizes[format]);
               if(keepBodies)parsed.bytes.set(packet,bytes);
             }
+            if(!applying)parsed.packets.forEach((packet,index)=>observe(packet,item.uid,index));
             // Only after authentication and validation of every body. The
             // application pass would skip every operation in this message.
             if(!applying&&parsed.packets.every(packet=>state.seen[packet.event.id])){
@@ -237,9 +255,10 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
           continue;
         }
         try{
+          if(applying&&parsed.packets.every(packet=>state.seen[packet.event.id]))continue;
           const events=parsed.packets.filter(p=>(p.event.path!=='.tesseraignore')===applying).map(p=>p.event);
           await loadHistory(db,prefix,state,events);
-          for(const packet of parsed.packets)yield {item,packet,format,parsed};
+          for(const packet of parsed.packets)yield {item,packet,format,parsed} as const;
           if(applying)await save();
         }finally{
           if(applying)decoded.forget(item);
@@ -279,6 +298,21 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       const retired=obsolete[event.id];
       if(event.op==='file'&&retired?.path===event.path&&(!retired.device||retired.device===event.device))return;
       if(!safePath(event.path)||ignore(event.path)||event.size>limit){excluded++;return;}
+      const chain=chains.get(event.path);
+      if(chain&&chain.events[0]===event){
+        chains.delete(event.path);
+        const last=chain.events.at(-1)!;
+        const body=decoded.checked(chain.uid,chain.index);
+        if(body){
+          const covered=chain.events.slice(0,-1).map(e=>e.id);
+          const outcome=await apply(files,state,last,body,prepare,covered);
+          if(outcome!=='deferred'){
+            record(outcome);
+            state.pendingApply=undefined;
+            return;
+          }
+        }
+      }
       const size=packet.partSize??partSizes[format];
       let bytes:IncomingBody;
       if(packet.count===1)bytes=current.bytes.get(packet)??packetBytes(packet,size);
@@ -336,8 +370,9 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       const page=await fetchWorkspacePage(account,scanned,sessionId);
       if(state.validity!==null&&state.validity!==page.uidValidity){
         scanned=0;cacheStart=0;state.cursor=0;state.validity=page.uidValidity;
-        invalid.clear();decoded.clear();resetInvalidMail();
-        await clearMailCache(db,mailCache);await save();continue;
+        invalid.clear();decoded.clear();chains.clear();budget=4096;resetInvalidMail();
+        await clearMailCache(db,mailCache);await save();
+        continue;
       }
       state.validity=page.uidValidity;
       const next=Number(page.lastFetchedUid);
@@ -361,6 +396,22 @@ export async function synchronize(folder:string,account:MailAccount,invitation:s
       state.policy=JSON.stringify([updatedRules,limit]);
       state.cursor=0;
       await save();
+    }
+    if(!cacheAvailable||updatedRules!==rules||Object.keys(waiting).length||
+      Object.keys(incomplete).length||Object.keys(state.deferredRemovals??{}).length)chains.clear();
+    const candidates:Operation[]=[];
+    for(const [path,row] of chains){
+      if(!row||row.events.length<2||!safePath(path)||ignore(path)||!decoded.checked(row.uid,row.index)){
+        chains.delete(path);
+      }else candidates.push(...row.events);
+    }
+    if(candidates.length){
+      await loadHistory(db,prefix,state,candidates);
+      for(const [path,row] of chains){
+        const prev=state.known[path];
+        if(!row||prev?.dir||prev?.deleted||prev?.replacing||row.events[0]!.base!==(prev?.id??null)||
+          row.events.some(e=>state.seen[e.id]||obsolete[e.id]))chains.delete(path);
+      }
     }
     while(state.cursor<scanned){
       const cursor=state.cursor;

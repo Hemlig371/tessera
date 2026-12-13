@@ -1,7 +1,7 @@
 import {b64,un64,type Packet,type Transfer} from './folder-sync';
 import {currentMailFormat,packetLimit,prepareSegments,encryptPacket,wireOverhead} from './mail-packet';
 
-export const partSizes={2:240*1024,3:1536*1024,4:2560*1024,5:2560*1024};
+export const partSizes={5:2560*1024};
 const batchPartSize=partSizes[currentMailFormat];
 export const mailSizeLimit=5*1024*1024;
 const headerAllowance=4096;

@@ -178,7 +178,7 @@ fn archive_to_trash(base:&Path,archive:&Path,saved:&Path)->Result<(),String>{
     fs::remove_dir(archive.join("contents")).map_err(failure)?;
     fs::remove_dir(archive).map_err(failure)
 }
-fn retain_before_change(base:&Path,path:&Path,validate:impl FnOnce(&Path)->Result<(),String>,
+fn retain_before_change(base:&Path,path:&Path,discard_if_unchanged:Option<&str>,validate:impl FnOnce(&Path)->Result<(),String>,
     change:impl FnOnce()->Result<(),String>)->Result<(),String>{
     let parent=path.parent().ok_or("unsupportedPath")?;
     let name=path.file_name().ok_or("unsupportedPath")?;
@@ -190,9 +190,23 @@ fn retain_before_change(base:&Path,path:&Path,validate:impl FnOnce(&Path)->Resul
     let archive=archive.keep();
     let saved=contents.join(name);
     fs::rename(path,&saved).map_err(failure)?;
+    // The preimage is already hashed by validate. Only rehash if the
+    // metadata changed during installation or timestamps are unavailable.
+    let stamp=||{
+        let m=fs::symlink_metadata(&saved).ok()?;
+        if !m.is_file(){return None;}
+        Some((m.len(),m.modified().ok()?))
+    };
+    let before=discard_if_unchanged.and_then(|_|stamp());
     let outcome=validate(&saved).and_then(|()|change());
     if outcome.is_ok(){
         fs::remove_file(marker).map_err(failure)?;
+        if discard_if_unchanged.is_some() &&
+            ((before.is_some() && before==stamp()) || check(&saved,discard_if_unchanged).is_ok()){
+            fs::remove_file(&saved).map_err(failure)?;
+            fs::remove_dir(&contents).map_err(failure)?;
+            return fs::remove_dir(&archive).map_err(failure);
+        }
         // The operation has committed. If archiving fails, retain the local recovery copy.
         let _=archive_to_trash(base,&archive,&saved);
     }else{
@@ -223,8 +237,33 @@ pub async fn workspace_io(app:tauri::AppHandle,op:String,path:String,data:Option
             }
             return Ok(json!(hashes));
         }
+        if op=="recoverParent"{
+            let target=child(&base,&path)?;
+            let parent=target.parent().ok_or("unsupportedPath")?;
+            if parent.try_exists().map_err(failure)?{recover_directory(parent)?;}
+            return Ok(Value::Null);
+        }
         if op=="kind"&&path==".tesseraignore"{recover_directory(&base)?;}
-        let p=child(&base,&path)?;
+        let p=if let Some(name)=path.strip_prefix(".tessera-trash/"){
+            if name.contains('/') || !name.contains(" (conflict ") ||
+                !matches!(op.as_str(),"kind"|"read"|"write"|"conflictHash") || expected.is_some(){
+                return Err("unsupportedPath".into());
+            }
+            let trash=base.join(".tessera-trash");
+            if op=="write"{
+                match fs::create_dir(&trash){
+                    Ok(())=>{},
+                    Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
+                    Err(e)=>return Err(failure(e))
+                }
+            }
+            match fs::symlink_metadata(&trash){
+                Ok(meta) if meta.is_dir() && trash.canonicalize().map_err(failure)?.starts_with(&base)=>{},
+                Err(e) if op=="kind" && e.kind()==std::io::ErrorKind::NotFound=>return Ok(Value::Null),
+                _=>return Err("unsupportedPath".into())
+            }
+            child(&trash,name)?
+        }else{child(&base,&path)?};
         match op.as_str(){
             "kind"=>match fs::symlink_metadata(&p){
                 Ok(m) if m.is_file()=>Ok(json!("file")),
@@ -232,16 +271,18 @@ pub async fn workspace_io(app:tauri::AppHandle,op:String,path:String,data:Option
                 Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(Value::Null),
                 _=>Err("workspaceUnavailable".into()),
             },
+            "conflictHash" if path.starts_with(".tessera-trash/")=>Ok(json!(scan_hash(&p,LIMIT)?)),
             "read"=>Ok(json!(STANDARD.encode(read(&p)?))),
             "mkdir"=>{fs::create_dir_all(p).map_err(failure)?;Ok(Value::Null)},
             "rmdir"=>{
                 require_empty_workspace_dir(&p)?;
-                retain_before_change(&base,&p,require_empty_workspace_dir,||Ok(()))?;
+                retain_before_change(&base,&p,None,require_empty_workspace_dir,||Ok(()))?;
                 Ok(Value::Null)
             },
-            "remove"=>{
+            "remove"|"removeCopied"=>{
                 check(&p,expected.as_deref())?;
-                retain_before_change(&base,&p,|saved|check(saved,expected.as_deref()),||Ok(()))?;
+                let discard=if op=="removeCopied"{expected.as_deref()}else{None};
+                retain_before_change(&base,&p,discard,|saved|check(saved,expected.as_deref()),||Ok(()))?;
                 Ok(Value::Null)
             },
             "write"=>{
@@ -253,9 +294,16 @@ pub async fn workspace_io(app:tauri::AppHandle,op:String,path:String,data:Option
                 stage.write_all(&raw).map_err(failure)?;
                 drop(raw);
                 stage.as_file().sync_all().map_err(failure)?;
-                check(&p,expected.as_deref())?;
                 let install=||stage.persist_noclobber(&p).map(|_|()).map_err(failure);
-                if expected.is_some(){retain_before_change(&base,&p,|saved|check(saved,expected.as_deref()),install)?;}else{install()?;}
+                if let Some(hash)=expected.as_deref(){
+                    // The caller checked the live path. Verify the actual inode
+                    // after the reversible rename and again before unlinking it.
+                    if !fs::symlink_metadata(&p).map_err(failure)?.is_file(){return Err("workspaceChanged".into())}
+                    retain_before_change(&base,&p,Some(hash),|saved|check(saved,Some(hash)),install)?;
+                }else{
+                    check(&p,None)?;
+                    install()?;
+                }
                 Ok(Value::Null)
             },
             _=>Err("invalidOperation".into())
@@ -295,13 +343,39 @@ mod recovery_tests{
     }
 
     #[test]
+    fn changed_preimage_is_restored_before_install(){
+        let directory=tempfile::tempdir().unwrap();
+        let base=directory.path().canonicalize().unwrap();
+        let file=base.join("edit");
+        fs::write(&file,b"local edit").unwrap();
+        let expected=format!("{:x}",Sha256::digest(b"before"));
+        let result=retain_before_change(&base,&file,Some(&expected),|saved|check(saved,Some(&expected)),
+            ||panic!("unexpected replacement"));
+        assert_eq!(result,Err("workspaceChanged".to_string()));
+        assert_eq!(fs::read(file).unwrap(),b"local edit");
+    }
+
+    #[test]
+    fn unchanged_preimage_is_temporary(){
+        let directory=tempfile::tempdir().unwrap();
+        let base=directory.path().canonicalize().unwrap();
+        let file=base.join("fixture.txt");
+        fs::write(&file,b"before").unwrap();
+        let expected=format!("{:x}",Sha256::digest(b"before"));
+        retain_before_change(&base,&file,Some(&expected),|saved|check(saved,Some(&expected)),
+            ||fs::write(&file,b"after").map_err(failure)).unwrap();
+        assert_eq!(fs::read_dir(&base).unwrap().count(),1);
+        assert_eq!(fs::read(file).unwrap(),b"after");
+    }
+
+    #[test]
     fn a_late_editor_write_survives_replacement(){
         let directory=tempfile::tempdir().unwrap();
         let base=directory.path().canonicalize().unwrap();
         let file=base.join("fixture.txt");
         fs::write(&file,b"before").unwrap();
         let expected=format!("{:x}",Sha256::digest(b"before"));
-        retain_before_change(&base,&file,|saved|{
+        retain_before_change(&base,&file,Some(&expected),|saved|{
             check(saved,Some(&expected))?;
             fs::write(saved,b"saved by editor").map_err(failure)?;
             Ok(())
@@ -321,7 +395,7 @@ mod recovery_tests{
         let folder=directory.path().join("nested");
         fs::create_dir(&folder).unwrap();
         require_empty_workspace_dir(&folder).unwrap();
-        let unchanged=retain_before_change(directory.path(),&folder,|saved|{
+        let unchanged=retain_before_change(directory.path(),&folder,None,|saved|{
             fs::write(saved.join("added.txt"),b"local only").map_err(failure)?;
             require_empty_workspace_dir(saved)
         },||Ok(()));
@@ -336,7 +410,7 @@ mod recovery_tests{
         let file=base.join("fixture.txt");
         for value in [b"first".as_slice(),b"second".as_slice()]{
             fs::write(&file,value).unwrap();
-            retain_before_change(&base,&file,|_|Ok(()),||Ok(())).unwrap();
+            retain_before_change(&base,&file,None,|_|Ok(()),||Ok(())).unwrap();
             assert!(!file.exists());
         }
         let mut copies=fs::read_dir(base.join(".tessera-trash")).unwrap()

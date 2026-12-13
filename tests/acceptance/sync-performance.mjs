@@ -45,7 +45,7 @@ function binaryFixture(size,label){
   return data;
 }
 
-async function seedOldJournal(page){
+async function seedHistory(page){
   await page.evaluate(async()=>{
     const db=await new Promise((resolve,reject)=>{
       const req=window.indexedDB.open('workspace-files-v1',1);
@@ -59,16 +59,17 @@ async function seedOldJournal(page){
         cursor.onsuccess=()=>{
           const row=cursor.result;
           if(!row||typeof row.key!=='string'||row.key.includes(':')){tx.abort();return;}
-          const journal=row.value;
-          tx.objectStore("sync").delete([row.key+":history","v1"]);
+          const groups=new Map();
           for(let index=0;index<50000;index++){
             const id='00000000-0000-4000-8000-'+index.toString(16).padStart(12,'0');
-            journal.seen[id]=true;
+            const suffix=id.slice(-3);
+            if(!groups.has(suffix))groups.set(suffix,[]);
+            groups.get(suffix).push(id);
           }
-          row.update(journal);
+          for(const [suffix,ids] of groups)tx.objectStore('sync').put(ids,[row.key+':history','seen',suffix]);
         };
         tx.oncomplete=resolve;
-        tx.onabort=()=>reject(tx.error??Error('Missing legacy journal'));
+        tx.onabort=()=>reject(tx.error??Error('Missing journal'));
       });
     }finally{db.close();}
   });
@@ -100,7 +101,7 @@ export async function runSyncPerformance({device,syncStatus,messages,interruptAf
     const aged=await device('performance-aged-'+run);
     await aged.page.getByLabel('Ключ пространства').fill(key);
     for(const d of [receiver,aged])assert.match(await syncStatus(d),/Почта приняла: 0/);
-    await seedOldJournal(aged.page);
+    await seedHistory(aged.page);
     const text='Tessera synthetic text fixture\n'.repeat(16);
     for(let i=0;i<1000;i++)await writeFile(join(sender.dir,'note-'+i+'.txt'),text);
     const out=await measure(run+'/text/send',sender,/Почта приняла: 1000/);

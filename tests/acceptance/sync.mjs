@@ -97,6 +97,7 @@ async function device(name,oneShot){
     assert.equal(cmd,'workspace_io');
     const path=join(dir,arg.path);
     switch(arg.op){
+    case 'recoverParent': return;
     case 'current': return dir;
     case 'kind': {
       try{return (await stat(path)).isDirectory()?'dir':'file';}
@@ -107,6 +108,7 @@ async function device(name,oneShot){
       const excluded=JSON.parse(arg.data??'[]').map(pattern=>new RegExp(pattern,'u'));
       async function walk(prefix){
         for(const name of await readdir(join(dir,prefix))){
+          if(name==='.tessera-trash')continue;
           const p=prefix+name;
           if(excluded.some(pattern=>pattern.test(p)))continue;
           const info=await stat(join(dir,p));
@@ -117,6 +119,7 @@ async function device(name,oneShot){
       await walk(arg.path?arg.path+'/':'');
       return rows;
     }
+    case 'conflictHash': return createHash('sha256').update(await readFile(path)).digest('hex');
     case 'hashes': {
       const {paths,limit}=JSON.parse(arg.data);
       const hashes=[];
@@ -135,10 +138,11 @@ async function device(name,oneShot){
     case 'rmdir': await rmdir(path);return;
     case 'mkdir': await mkdir(path,{recursive:true}); return;
     case 'write':
+    case 'removeCopied':
     case 'remove':{
       const old=await readFile(path).catch(()=>null);
       assert.equal(old?createHash('sha256').update(old).digest('hex'):null,arg.expected);
-      if(arg.op==='remove')await unlink(path);
+      if(arg.op!=='write')await unlink(path);
       else{await mkdir(dirname(path),{recursive:true});await writeFile(path,Buffer.from(arg.data,'base64'));}
       return;
     }}
@@ -306,138 +310,6 @@ async function journalReplay(){
   for(const d of [sender,offline])await d.page.context().close();
 }
 
-async function journalMigration(){
-  const d=await device('legacy-journal');
-  const {page,dir}=d;
-  await page.getByRole('button',{name:'Создать ключ'}).click();
-  const paths=['seen.txt','obsolete.txt','fresh.txt'];
-  for(const path of paths)await writeFile(join(dir,path),path);
-  await sync(d);
-  const letters=messages.length;
-  const {snapshot}=await journalSnapshot(page);
-  for(const path of paths)await unlink(join(dir,path));
-  const [seen,obsolete,fresh]=paths.map(path=>snapshot.known[path]);
-  const tombstone={...seen,id:crypto.randomUUID(),deleted:true};
-  // Rewind onto real authenticated mail. The third ID shares a bucket
-  // with an unrelated processed operation and must still be applied.
-  snapshot.cursor=0;
-  snapshot.known={[paths[0]]:tombstone};
-  snapshot.obsolete={[obsolete.id]:{path:paths[1],device:snapshot.device}};
-  const collision=(fresh.id[0]==='0'?'1':'0')+fresh.id.slice(1);
-  snapshot.seen={[collision]:true};
-  for(let i=0;i<400;i++)snapshot.seen[crypto.randomUUID()]=true;
-  await page.evaluate(async({snapshot,id})=>{
-    const db=await new Promise(resolve=>{
-      const req=window.indexedDB.open('workspace-files-v1');
-      req.onsuccess=()=>resolve(req.result);
-    });
-    await new Promise((resolve,reject)=>{
-      const tx=db.transaction('sync','readwrite');
-      const store=tx.objectStore('sync');
-      const first=store.getKey(window.IDBKeyRange.lowerBound(''));
-      first.onsuccess=()=>{
-        const prefix=first.result;
-        store.clear();
-        store.put(snapshot,prefix);
-        store.put({map:'seen',key:id,value:true},[prefix,'map','seen',id]);
-        store.put({map:'invalidMail',key:'42',value:'invalidPacket'},[prefix,'map','invalidMail','42']);
-      };
-      tx.oncomplete=resolve;
-      tx.onabort=()=>reject(tx.error);
-    });
-    db.close();
-    const put=window.IDBObjectStore.prototype.put;
-    window.IDBObjectStore.prototype.put=function(value,key){
-      const req=put.call(this,value,key);
-      if(Array.isArray(key)&&key[1]==='v1'){
-        window.IDBObjectStore.prototype.put=put;
-        this.transaction.abort();
-      }
-      return req;
-    };
-  },{snapshot,id:seen.id});
-  assert.match(await syncStatus(d),/Обмен не завершён/);
-  const failed=await journalSnapshot(page);
-  assert.deepEqual(failed.snapshot,snapshot);
-  assert.equal(failed.deltas,2);
-  assert.equal(failed.history.length,0);
-  assert.equal(messages.length,letters);
-  assert.match(await sync(d),/Почта приняла: 0 · Обновлено: 1/);
-  assert.deepEqual(await readdir(dir),['fresh.txt']);
-  const migrated=await journalSnapshot(page);
-  assert.deepEqual(migrated.snapshot.seen,{});
-  assert.deepEqual(migrated.snapshot.known,{});
-  assert.ok(migrated.history.some(([,section,id,value])=>section==='invalidMail'&&id==='42'&&value==='invalidPacket'));
-  assert.ok(migrated.history.some(([,section,,ids])=>section==='seen'&&ids.includes(seen.id)));
-  await page.reload();
-  await writeFile(join(dir,'seen.txt'),'recreated');
-  assert.match(await sync(d),/Почта приняла: 1/);
-  const recreated=await journalSnapshot(page);
-  assert.equal(recreated.known['seen.txt'].origin.base,tombstone.id);
-  assert.ok(!recreated.history.some(([,section,id])=>section==='known'&&id==='seen.txt'));
-  assert.equal(messages.length,letters+1);
-  await page.context().close();
-}
-
-async function journalReceipts(){
-  const d=await device('legacy-receipts');
-  await d.page.getByRole('button',{name:'Создать ключ'}).click();
-  await writeFile(join(d.dir,'multipart.bin'),randomBytes(4400000));
-  const before=messages.length;
-  failAfter=1;
-  try{assert.match(await syncStatus(d),/Обмен не завершён/);}
-  finally{failAfter=Infinity;}
-  assert.equal(messages.length,before+1);
-  // A crash before the first compaction leaves only a header and deltas.
-  const {snapshot}=await journalSnapshot(d.page);
-  assert.equal(Object.keys(snapshot.sentParts).length,1);
-  await d.page.evaluate(async snapshot=>{
-    const db=await new Promise(resolve=>{
-      const req=window.indexedDB.open('workspace-files-v1');
-      req.onsuccess=()=>resolve(req.result);
-    });
-    await new Promise((resolve,reject)=>{
-      const tx=db.transaction('sync','readwrite');
-      const store=tx.objectStore('sync');
-      const first=store.getKey(window.IDBKeyRange.lowerBound(''));
-      first.onsuccess=()=>{
-        const prefix=first.result;
-        store.clear();
-        const {device,cursor,validity,headerScan}=snapshot;
-        store.put({head:{device,cursor,validity,headerScan}},[prefix,'head']);
-        for(const map of ['outgoing','sentParts']){
-          for(const [key,value] of Object.entries(snapshot[map])){
-            store.put({map,key,value},[prefix,'map',map,key]);
-          }
-        }
-      };
-      tx.oncomplete=resolve;
-      tx.onabort=()=>reject(tx.error);
-    });
-    db.close();
-  },snapshot);
-  // The retry reads its own authenticated parts. Neither should be copied
-  // into the temporary mailbox page for a second pass.
-  await d.page.evaluate(()=>{
-    window.savedPageUids=[];
-    const put=window.IDBObjectStore.prototype.put;
-    window.IDBObjectStore.prototype.put=function(value,key){
-      if(typeof key==='string'&&key.includes(':mail-page:'))window.savedPageUids.push(value.messages.map(item=>item.uid));
-      return put.apply(this,arguments);
-    };
-  });
-  assert.match(await sync(d),/Почта приняла: 1/);
-  const pages=await d.page.evaluate(()=>window.savedPageUids);
-  assert.ok(pages.length>0);
-  assert.ok(pages.flat().every(uid=>uid<=before));
-  assert.equal(messages.length,before+2);
-  assert.match(await sync(d),/Почта приняла: 0/);
-  assert.equal(messages.length,before+2);
-  await d.page.context().close();
-}
-
-// Interrupt the bridge after a real mutation, before its caller can save.
-// A second failure can abort the receipt during startup reconciliation.
 async function interruptApply(d,number=1){
   const {page}=d;
   await page.evaluate(n=>{
@@ -473,8 +345,9 @@ async function applyRecovery(){
     for(const d of [b,c]){
       const {known,history}=await journalSnapshot(d.page);
       assert.deepEqual(known,expected);
-      assert.deepEqual(await readdir(d.dir),await readdir(a.dir));
-      for(const path of await readdir(a.dir))assert.deepEqual(await readFile(join(d.dir,path)),await readFile(join(a.dir,path)));
+      const working=async dir=>(await readdir(dir)).filter(name=>name!=='.tessera-trash');
+      assert.deepEqual(await working(d.dir),await working(a.dir));
+      for(const path of await working(a.dir))assert.deepEqual(await readFile(join(d.dir,path)),await readFile(join(a.dir,path)));
       const deleted=rows=>rows.filter(([,map])=>map==='known').map(([, ,k,v])=>[k,v.id]).sort();
       assert.deepEqual(deleted(history),deleted((await journalSnapshot(a.page)).history));
     }
@@ -660,6 +533,10 @@ async function runRegression(){
   assert.match(await sync(left),/Конфликтов: 1/);
   for(const d of [left,right]){
     const notes=(await readdir(d.dir)).filter(p=>p.endsWith('.md'));
+    assert.deepEqual(notes,['note.md']);
+    const copies=(await readdir(join(d.dir,'.tessera-trash'))).filter(p=>/^note \(conflict [a-f0-9]{12}\)\.md$/.test(p));
+    assert.equal(copies.length,1);
+    notes.push(join('.tessera-trash',copies[0]));
     assert.deepEqual((await Promise.all(notes.map(p=>readFile(join(d.dir,p),'utf8')))).sort(),['pc offline','phone offline']);
   }
   await rmdir(join(right.dir,'empty'));await unlink(join(right.dir,'budget.csv'));await sync(right);
@@ -747,23 +624,27 @@ async function runRegression(){
 
     const raw=Buffer.from(key.split(':').at(-1),'base64');
     const fingerprint=createHash('sha256').update(raw).digest('hex');
-    const legacyKey=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt']);
-    async function inject(path,{format=2,op='file',base=null,data=Buffer.from('original format')}={}){
-      const hash=format===2?fingerprint:createHash('sha256').update('tessera-batch-v3:'+fingerprint).digest('hex');
+    const packetKey=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt']);
+    async function inject(path,{op='file',base=null,data=Buffer.from('original format')}={}){
+      const format=5;
+      const hash=createHash('sha256').update('tessera-batch-v5:'+fingerprint).digest('hex');
       const source=hash.slice(0,32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,'$1-$2-$3-$4-$5');
       const event={op,id:crypto.randomUUID(),device:crypto.randomUUID(),path,base,
         hash:op==='file'?createHash('sha256').update(data).digest('hex'):'',time:Date.now(),size:data.length};
       const header=Buffer.from('TESSERA'+format),iv=randomBytes(12);
       const packet={event,part:0,count:1,body:data.toString('base64')};
-      const body=Buffer.concat([Buffer.of(0),Buffer.from(JSON.stringify(format===2?packet:{packets:[packet]}))]);
-      const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:header},legacyKey,body);
+      const body=Buffer.concat([Buffer.of(0),Buffer.from(JSON.stringify({packets:[packet]}))]);
+      const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:header},packetKey,body);
       const payload=Buffer.concat([header,iv,Buffer.from(ciphertext)]).toString('base64');
       messages.push({uid:messages.length+1,source,payload});
       return event.id;
     }
-    for(const format of [2,3])await inject('legacy-'+format+'.txt',{format});
+    let base=null;
+    for(let i=0;i<20;i++)base=await inject('chain.txt',{base,data:Buffer.from(String(i))});
+    right.startMetrics();
     await sync(right);
-    for(const format of [2,3])assert.equal(await readFile(join(right.dir,'legacy-'+format+'.txt'),'utf8'),'original format');
+    assert.equal(right.finishMetrics().calls.write,1);
+    assert.equal(await readFile(join(right.dir,'chain.txt'),'utf8'),'19');
     const sharedData=Buffer.alloc(1025,65);
     const sharedHash=createHash('sha256').update('tessera-batch-v5:'+fingerprint).digest('hex');
     const sharedSource=sharedHash.slice(0,32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,'$1-$2-$3-$4-$5');
@@ -777,7 +658,7 @@ async function runRegression(){
       const packets=sharedEvents.map(event=>({event,part,count:2,partSize:1024,
         body:sharedData.subarray(part*1024,(part+1)*1024).toString('base64')}));
       const payload=Buffer.concat([Buffer.of(0),Buffer.from(JSON.stringify({packets}))]);
-      const sealed=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:header},legacyKey,payload);
+      const sealed=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:header},packetKey,payload);
       messages.push({uid:messages.length+1,source:sharedSource,payload:Buffer.concat([header,iv,Buffer.from(sealed)]).toString('base64')});
     }
     await injectShared(0);
@@ -915,8 +796,6 @@ async function runRegression(){
   if(!tls){
     messages.length=0;
     await journalReplay();
-    await journalMigration();
-    await journalReceipts();
     await journalRecovery();
     await applyRecovery();
   }
@@ -931,10 +810,8 @@ try{
     console.log('Journal replay passed.');
   }else if(process.argv.includes('--journal')){
     await journalReplay();
-    await journalMigration();
-    await journalReceipts();
     await journalRecovery();
-    console.log('Journal migration and recovery passed.');
+    console.log('Journal replay and recovery passed.');
   }else if(performanceMode){
     await runSyncPerformance({
       device,syncStatus,messages,

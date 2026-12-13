@@ -22,10 +22,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: {node-version: 24, cache: npm}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
       - uses: Swatinem/rust-cache@v2
         with: {workspaces: "src-tauri -> target"}
       - run: npm ci
       - run: npm run build:desktop -- --bundles ${{ matrix.bundle }}
+      - name: Record installer and sidecar sizes
+        shell: pwsh
+        run: |
+          Get-ChildItem src-tauri/target/release/bundle -Recurse -File -Include *.dmg,*.exe | ForEach-Object { Write-Output "$($_.Name) $($_.Length) bytes" }
+          Get-ChildItem src-tauri/binaries -File | Get-FileHash -Algorithm SHA256 | Format-List
       - run: npx playwright install chromium
       - run: node tests/acceptance/sync.mjs
       - run: npm test

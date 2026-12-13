@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import {execFileSync,spawn} from 'node:child_process';
+import {execFileSync,spawn,spawnSync} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import {mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises';
 import {createServer,connect} from 'node:net';
+import {createServer as tlsServer} from 'node:tls';
 import {homedir,tmpdir} from 'node:os';
-import {join,toNamespacedPath} from 'node:path';
+import {dirname,join,toNamespacedPath} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {address,password,invitation,fixture,startMailbox,stop,waitFor} from './isolated-mailbox.mjs';
 
@@ -16,14 +17,20 @@ assert.ok(!mode||(['seed','verify'].includes(mode)&&transfer));
 assert.ok(binary);
 const dir=await mkdtemp(join(tmpdir(),'tessera-installed-'));
 const profile=join(windows?process.env.APPDATA:join(homedir(),'Library','Application Support'),'app.tessera.personal');
-const curlPath=windows?join(process.env.SystemRoot,'System32','curl.exe'):'/usr/bin/curl';
+const curlPath=join(dirname(binary),windows?'tessera-curl.exe':'tessera-curl');
+const version=execFileSync(curlPath,['--disable','--version'],{encoding:'utf8'});
+assert.match(version,/^curl 8\.24\.0 /);
+assert.match(version,/Protocols:.*\bsmtp\s+smtps\b/);
+assert.match(version,windows?/Schannel/i:/OpenSSL\/3\.5\.10/);
+if(!windows)execFileSync('codesign',['--verify','--strict',curlPath]);
 const vault=fileURLToPath(new URL('./windows-vault.ps1',import.meta.url));
 const ps=(...args)=>execFileSync('powershell.exe',['-NoProfile','-NonInteractive',...args],{stdio:'ignore',timeout:15000});
 const config=join(profile,'workspace.path');
 const prior=await readFile(config).catch(error=>{if(error.code==='ENOENT')return null;throw error;});
 const targets=[];
 const sockets=new Set();
-let server,app,proxy,priorKeychains;
+let server,app,proxy,priorKeychains,challenge;
+let refused=false;
 const keychain=join(dir,'tessera.keychain-db');
 const tunnelCounts={smtp:0,imap:0};
 let appStatus='';
@@ -33,6 +40,32 @@ try{
   const {cert}=mailbox;
   server=mailbox.server;
   if(mode==='verify')await mailbox.importMessages(transfer);
+
+  if(!mode){
+    // Both an untrusted chain and a trusted certificate for another name must fail.
+    for(const args of [['smtps://localhost:3465'],['--cacert',cert,'--resolve',
+      'wrong.invalid:3465:127.0.0.1','smtps://wrong.invalid:3465']]){
+      const result=spawnSync(curlPath,['--disable','--noproxy','*','--max-time','8',...args]);
+      assert.ok([60,35,51].includes(result.status),'invalid TLS endpoint accepted or unavailable: '+result.status);
+    }
+    // Reject native AUTH before DATA, then route the fallback to real GreenMail.
+    challenge=tlsServer({pfx:await readFile(join(dir,'server.p12')),passphrase:'changeit'},socket=>{
+      socket.on('error',()=>socket.destroy());
+      socket.write('220 localhost fixture\r\n');
+      let input='';
+      socket.on('data',chunk=>{
+        input+=chunk.toString();
+        if(!input.endsWith('\r\n'))return;
+        if(input.startsWith('EHLO '))socket.write('250-localhost\r\n250 AUTH PLAIN\r\n');
+        else if(input.startsWith('AUTH PLAIN ')){
+          refused=true;
+          socket.end('535 try another mechanism\r\n');
+        }else socket.destroy();
+        input='';
+      });
+    });
+    await new Promise(resolve=>challenge.listen(0,'127.0.0.1',resolve));
+  }
 
   // Only the packaged app's child processes use this proxy. It never connects off-loopback.
   proxy=createServer(socket=>{
@@ -50,7 +83,7 @@ try{
       const port=destinations.get(target);
       if(!port){socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');return;}
       tunnelCounts[port===3465?'smtp':'imap']++;
-      const upstream=connect(port,'127.0.0.1',()=>{
+      const upstream=connect(port===3465&&challenge&&!refused?challenge.address().port:port,'127.0.0.1',()=>{
         socket.write('HTTP/1.1 200 Connection established\r\n\r\n');
         upstream.write(request.subarray(end+4));
         socket.pipe(upstream).pipe(socket);
@@ -63,6 +96,8 @@ try{
   await new Promise(resolve=>proxy.listen(0,'127.0.0.1',resolve));
   const proxyUrl='http://127.0.0.1:'+proxy.address().port;
   const env={...process.env,ALL_PROXY:proxyUrl,all_proxy:proxyUrl,NO_PROXY:'',no_proxy:'',CURL_CA_BUNDLE:cert};
+  for(const name of Object.keys(env))if(name.toUpperCase()==='PATH')delete env[name];
+  env.PATH=dir;
   if(!windows){
     priorKeychains=execFileSync('security',['list-keychains','-d','user'],{encoding:'utf8'})
       .trim().split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line.trim()));
@@ -96,6 +131,7 @@ try{
     await writeFile(config,toNamespacedPath(await realpath(left)));
     app=launch();
     await waitFor(()=>mailbox.uids().length,'Packaged desktop app did not deliver mail');
+    if(!mode)assert.ok(refused&&tunnelCounts.smtp===2,'expected native AUTH followed by one fallback');
     await stop(app);
   }
   if(mode==='seed'){
@@ -119,6 +155,7 @@ try{
 }finally{
   await stop(app);
   for(const socket of sockets)socket.destroy();
+  if(challenge)challenge.close();
   if(proxy)await new Promise(resolve=>proxy.close(resolve));
   await stop(server);
   for(const target of targets){

@@ -22,17 +22,26 @@ fn account(v:&Value,kind:&str)->Result<Account,String>{
     Ok(Account{host:host.into(),port,user:field(v,"user",254)?.into(),password:field(v,"password",1024)?.into()})
 }
 fn quoted(t:&str)->String{format!("\"{}\"",t.replace('\\',"\\\\").replace('"',"\\\""))}
-#[cfg(windows)]
-fn curl_path()->PathBuf{PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(||"C:\\Windows".into())).join("System32").join("curl.exe")}
-#[cfg(target_os="macos")]
-fn curl_path()->PathBuf{PathBuf::from("/usr/bin/curl")}
-#[cfg(not(any(windows,target_os="macos")))]
-fn curl_path()->PathBuf{PathBuf::from("/usr/bin/false")}
+// Tauri strips the target triple and places the sidecar beside the executable
+// (Contents/MacOS on macOS). Cargo test binaries live one level deeper.
+fn curl_path()->Result<PathBuf,String>{
+    let exe=std::env::current_exe().map_err(|_|"mailClientUnavailable")?;
+    let dir=exe.parent().filter(|p|p.is_absolute()).ok_or("mailClientUnavailable")?;
+    #[cfg(test)]
+    let dir=if dir.ends_with("deps"){dir.parent().ok_or("mailClientUnavailable")?}else{dir};
+    let path=dir.join(if cfg!(windows){"tessera-curl.exe"}else{"tessera-curl"});
+    if !path.symlink_metadata().is_ok_and(|m|m.is_file()){
+        return Err("mailClientUnavailable".into());
+    }
+    Ok(path)
+}
 
 // Supply credentials through stdin to keep them out of process arguments.
 fn curl(a:&Account,scheme:&str,urlpath:&str,extra:&[&str])->Result<String,String>{
     if !matches!(scheme,"smtps"|"smtp"){return Err("mailTransportFailed".into());}
-    let mut process=Command::new(curl_path());
+    let binary=curl_path()?;
+    let mut process=Command::new(&binary);
+    process.current_dir(binary.parent().ok_or("mailClientUnavailable")?).env_remove("PATH");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -42,6 +51,8 @@ fn curl(a:&Account,scheme:&str,urlpath:&str,extra:&[&str])->Result<String,String
     process.args(["--disable","--config","-","--silent","--fail","--tlsv1.2",
         "--connect-timeout","12","--max-time","90","--max-filesize",&MAX_INBOUND_MAIL.to_string(),
         "--proto","=smtps,smtp","--ssl-reqd","--write-out","%{response_code}"]);
+    #[cfg(target_os="macos")]
+    process.arg("--ca-native");
     if let Some(bundle)=std::env::var_os("CURL_CA_BUNDLE").filter(|value|!value.is_empty()){
         // Schannel ignores curl's CA environment variable unless the bundle is passed explicitly.
         process.arg("--cacert").arg(bundle);

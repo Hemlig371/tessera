@@ -60,6 +60,7 @@ async function seedOldJournal(page){
           const row=cursor.result;
           if(!row||typeof row.key!=='string'||row.key.includes(':')){tx.abort();return;}
           const journal=row.value;
+          tx.objectStore("sync").delete([row.key+":history","v1"]);
           for(let index=0;index<50000;index++){
             const id='00000000-0000-4000-8000-'+index.toString(16).padStart(12,'0');
             journal.seen[id]=true;

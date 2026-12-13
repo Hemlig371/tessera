@@ -83,23 +83,39 @@ class SyncMailPlugin : Plugin() {
     private var imapSession:Session<Imap>?=null
     private fun sessionId(call:PluginCall)=call.getString("sessionId")
         ?.takeIf { it.matches(Regex("[0-9a-f-]{36}")) }
+    private fun closeSessions(id:String?) {
+        val smtp=runCatching {
+            synchronized(smtpLock){
+                val saved=smtpSession
+                if(id==null || saved?.id==id){
+                    smtpSession=null
+                    saved?.transport?.close()
+                }
+            }
+        }
+        val imap=runCatching {
+            synchronized(imapLock){
+                val saved=imapSession
+                if(id==null || saved?.id==id){
+                    imapSession=null
+                    saved?.transport?.close()
+                }
+            }
+        }
+        smtp.getOrThrow()
+        imap.getOrThrow()
+    }
+
     @PluginMethod fun close(call:PluginCall) {
         launch(call) {
-            val id=sessionId(call)
-            synchronized(smtpLock){
-                if(smtpSession?.id==id){smtpSession?.transport?.close();smtpSession=null}
-            }
-            synchronized(imapLock){
-                if(imapSession?.id==id){imapSession?.transport?.close();imapSession=null}
-            }
+            sessionId(call)?.let { closeSessions(it) }
             JSObject()
         }
     }
 
     override fun handleOnDestroy(){
         thread(name="tessera-close-mail"){
-            synchronized(smtpLock){runCatching { smtpSession?.transport?.close() };smtpSession=null}
-            synchronized(imapLock){runCatching { imapSession?.transport?.close() };imapSession=null}
+            runCatching { closeSessions(null) }
         }
         super.handleOnDestroy()
     }
@@ -158,7 +174,10 @@ class SyncMailPlugin : Plugin() {
             val bytes=smtpSizeExtension.find(hello)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it>0 }
             synchronized(smtpLock){
                 if(id!=null){
-                    smtpSession?.transport?.close()
+                    val previous=smtpSession
+                    smtpSession=null
+                    try { previous?.transport?.close() }
+                    catch(error:Exception){runCatching { channel.close() };throw error}
                     smtpSession=Session(id,owner,Smtp(channel,hello,startTls))
                 }else channel.use { runCatching { it.send("QUIT\r\n") } }
             }

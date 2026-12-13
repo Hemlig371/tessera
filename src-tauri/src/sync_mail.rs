@@ -22,17 +22,31 @@ fn account(v:&Value,kind:&str)->Result<Account,String>{
     Ok(Account{host:host.into(),port,user:field(v,"user",254)?.into(),password:field(v,"password",1024)?.into()})
 }
 fn quoted(t:&str)->String{format!("\"{}\"",t.replace('\\',"\\\\").replace('"',"\\\""))}
-#[cfg(windows)]
-fn curl_path()->PathBuf{PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(||"C:\\Windows".into())).join("System32").join("curl.exe")}
-#[cfg(target_os="macos")]
-fn curl_path()->PathBuf{PathBuf::from("/usr/bin/curl")}
-#[cfg(not(any(windows,target_os="macos")))]
-fn curl_path()->PathBuf{PathBuf::from("/usr/bin/false")}
+// Tauri installs the sidecar beside the executable (Contents/MacOS on macOS).
+fn curl_path()->Result<PathBuf,String>{
+    #[cfg(not(test))]
+    let exe=std::env::current_exe().map_err(|_|"mailClientUnavailable")?;
+    #[cfg(not(test))]
+    let dir=exe.parent().filter(|p|p.is_absolute()).ok_or("mailClientUnavailable")?;
+    // Cargo may launch tests under deps/ or build/<package>/<hash>/out/.
+    // Use the same profile directory as tauri-build for tests only.
+    #[cfg(test)]
+    let dir=std::path::Path::new(env!("OUT_DIR")).ancestors()
+        .find(|path|path.ends_with("build")).and_then(|path|path.parent())
+        .filter(|p|p.is_absolute()).ok_or("mailClientUnavailable")?;
+    let path=dir.join(if cfg!(windows){"tessera-curl.exe"}else{"tessera-curl"});
+    if !path.symlink_metadata().is_ok_and(|m|m.is_file()){
+        return Err("mailClientUnavailable".into());
+    }
+    Ok(path)
+}
 
 // Supply credentials through stdin to keep them out of process arguments.
 fn curl(a:&Account,scheme:&str,urlpath:&str,extra:&[&str])->Result<String,String>{
     if !matches!(scheme,"smtps"|"smtp"){return Err("mailTransportFailed".into());}
-    let mut process=Command::new(curl_path());
+    let binary=curl_path()?;
+    let mut process=Command::new(&binary);
+    process.current_dir(binary.parent().ok_or("mailClientUnavailable")?).env_remove("PATH");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -42,6 +56,8 @@ fn curl(a:&Account,scheme:&str,urlpath:&str,extra:&[&str])->Result<String,String
     process.args(["--disable","--config","-","--silent","--fail","--tlsv1.2",
         "--connect-timeout","12","--max-time","90","--max-filesize",&MAX_INBOUND_MAIL.to_string(),
         "--proto","=smtps,smtp","--ssl-reqd","--write-out","%{response_code}"]);
+    #[cfg(target_os="macos")]
+    process.arg("--ca-native");
     if let Some(bundle)=std::env::var_os("CURL_CA_BUNDLE").filter(|value|!value.is_empty()){
         // Schannel ignores curl's CA environment variable unless the bundle is passed explicitly.
         process.arg("--cacert").arg(bundle);
@@ -500,7 +516,7 @@ mod tests{
     fn native_mail_session_roundtrip(){
         let dir=tempfile::tempdir().unwrap();
         let mut args=json!({"smtpHost":"localhost","smtpPort":3465,"imapHost":"localhost","imapPort":3993,
-          "user":"sync","password":"ci-password","address":"sync@localhost","kind":"packet",
+          "user":"session","password":"ci-password","address":"session@localhost","kind":"packet",
           "source":"12345678-1234-4123-8123-123456789abc","id":"87654321-4321-4433-8433-123456789abc",
           "offset":-1,"payload":"c2Vzc2lvbi1maXh0dXJl","afterUid":0,"limit":16,
           "sessionId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"});

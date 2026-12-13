@@ -1,0 +1,15 @@
+{
+  "build": {
+    "beforeBuildCommand": "python scripts/build-curl.py && npm run licenses && npm run build",
+    "beforeDevCommand": "python scripts/build-curl.py && npm run dev"
+  },
+  "bundle": {
+    "externalBin": [
+      "binaries/tessera-curl"
+    ],
+    "resources": [
+      "../licenses/third-party.txt",
+      "binaries/curl-notices.txt"
+    ]
+  }
+}

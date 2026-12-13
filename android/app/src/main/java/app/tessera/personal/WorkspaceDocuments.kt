@@ -56,7 +56,21 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
             check(output.size()+n<=64*1024*1024);output.write(buf,0,n) }
         output.toByteArray()
     }
-    private fun hash(uri:Uri)=MessageDigest.getInstance("SHA-256").digest(bytes(uri)).joinToString("") { "%02x".format(it) }
+    private fun hash(uri:Uri)=checkNotNull(streamHash(uri,64L*1024*1024,ByteArray(65536)))
+    private fun streamHash(uri:Uri,limit:Long,buffer:ByteArray):String? {
+        val digest=MessageDigest.getInstance("SHA-256")
+        var size=0L
+        requireNotNull(resolver.openInputStream(uri)).use { input ->
+            while(true){
+                val count=input.read(buffer)
+                if(count<0)break
+                size+=count
+                check(size<=64L*1024*1024)
+                digest.update(buffer,0,count)
+            }
+        }
+        return if(size>limit)null else digest.digest().joinToString("") { "%02x".format(it) }
+    }
     private fun rename(parent:Uri,source:Uri,name:String):Uri {
         val renamed=requireNotNull(D.renameDocument(resolver,source,name))
         check(children(parent).any { it.name==name && it.uri==renamed })
@@ -101,6 +115,7 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
         require(paths.length()<=32 && limit in 0L..64L*1024*1024)
         val listings=mutableMapOf<Uri,Map<String,List<Entry>>>()
         val hashes=JSONArray()
+        val buffer=ByteArray(65536)
         repeat(paths.length()) { index ->
             val names=parts(paths.getString(index))
             var parent=root
@@ -110,19 +125,7 @@ internal class WorkspaceDocuments(private val context:Context, private val tree:
                 check(entry.dir==(depth<names.lastIndex))
                 parent=entry.uri
             }
-            val digest=MessageDigest.getInstance("SHA-256")
-            val buffer=ByteArray(65536)
-            var size=0L
-            requireNotNull(resolver.openInputStream(parent)).use { input ->
-                while(true){
-                    val count=input.read(buffer)
-                    if(count<0)break
-                    size+=count
-                    check(size<=64L*1024*1024)
-                    digest.update(buffer,0,count)
-                }
-            }
-            hashes.put(if(size>limit)JSONObject.NULL else digest.digest().joinToString("") { "%02x".format(it) })
+            hashes.put(streamHash(parent,limit,buffer) ?: JSONObject.NULL)
         }
         return hashes
     }

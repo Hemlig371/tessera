@@ -1,7 +1,6 @@
-name: Sync performance baseline
+name: Sync performance
 on:
-  push:
-    branches: [codex/sync-perf-baseline]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:

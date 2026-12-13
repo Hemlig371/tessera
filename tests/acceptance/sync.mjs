@@ -912,7 +912,14 @@ async function runRegression(){
     assert.equal(snapshot.known['same.txt'].hash,createHash('sha256').update('bbb').digest('hex'));
     await sameMetadata.page.context().close();
   }
-  if(!tls){await journalRecovery();await applyRecovery();}
+  if(!tls){
+    messages.length=0;
+    await journalReplay();
+    await journalMigration();
+    await journalReceipts();
+    await journalRecovery();
+    await applyRecovery();
+  }
   console.log('UI sync regression scenarios passed.');
 }
 try{

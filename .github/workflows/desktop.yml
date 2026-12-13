@@ -1,12 +1,45 @@
 name: Workspace Acceptance
 on:
   push:
-    branches-ignore: [codex/sync-perf-baseline]
+    branches: ['**']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 24, cache: npm}
+      - name: Check release versions
+        run: |
+          python3 - <<'PYTHON'
+          import json, pathlib, re, tomllib
+          def read(path):
+              return pathlib.Path(path).read_text()
+          version = json.loads(read('package.json'))['version']
+          lock = json.loads(read('package-lock.json'))
+          assert lock['version'] == lock['packages']['']['version'] == version
+          assert json.loads(read('src-tauri/tauri.conf.json'))['version'] == version
+          assert tomllib.loads(read('src-tauri/Cargo.toml'))['package']['version'] == version
+          assert [p['version'] for p in tomllib.loads(read('src-tauri/Cargo.lock'))['package'] if p['name']=='tessera'] == [version]
+          assert f'versionName "{version}"' in read('android/app/build.gradle')
+          assert f"RELEASE_VERSION: '{version}'" in read('.github/workflows/release.yml')
+          PYTHON
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: npm test
+      - run: npx playwright install --with-deps chromium
+      - run: node tests/acceptance/sync.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tessera-web
+          path: dist/
+          if-no-files-found: error
   desktop:
+    needs: web
     strategy:
       fail-fast: false
       matrix:
@@ -27,15 +60,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with: {workspaces: "src-tauri -> target"}
       - run: npm ci
-      - run: npm run build:desktop -- --bundles ${{ matrix.bundle }}
+      - uses: actions/download-artifact@v4
+        with: {name: tessera-web, path: dist}
+      - name: Package the tested frontend with the native sidecar
+        shell: pwsh
+        run: |
+          $config = Join-Path $env:RUNNER_TEMP build-hook.json
+          '{"build":{"beforeBuildCommand":"python scripts/build-curl.py"}}' | Set-Content -Encoding utf8NoBOM $config
+          npm run build:desktop -- --config "$config" --bundles ${{ matrix.bundle }}
       - name: Record installer and sidecar sizes
         shell: pwsh
         run: |
           Get-ChildItem src-tauri/target/release/bundle -Recurse -File -Include *.dmg,*.exe | ForEach-Object { Write-Output "$($_.Name) $($_.Length) bytes" }
           Get-ChildItem src-tauri/binaries -File | Get-FileHash -Algorithm SHA256 | Format-List
       - run: npx playwright install chromium
-      - run: node tests/acceptance/sync.mjs
-      - run: npm test
       - run: cargo test --manifest-path src-tauri/Cargo.toml --locked
       - run: node tests/acceptance/mail-server.mjs
       - name: Install and launch Windows installer
@@ -129,3 +167,33 @@ jobs:
           $exe = Get-ChildItem $location -Recurse -Filter tessera.exe | Select-Object -First 1
           node tests/acceptance/desktop-installed.mjs $exe.FullName verify exchange/from-android
           if ($LASTEXITCODE -ne 0) { throw "Android to Windows exchange failed" }
+
+  installers:
+    needs: verify-android-on-windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tessera-{android-release,windows,macos}
+          path: bundles
+      - name: Check installer names, signatures metadata and SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(jq -er .version package.json)
+          (cd bundles/tessera-android-release && sha256sum --check SHA256SUMS)
+          mkdir release
+          mv bundles/tessera-windows/nsis/*_"$version"_x64-setup.exe "release/Tessera-$version-Windows-x64.exe"
+          mv bundles/tessera-macos/dmg/*_"$version"_aarch64.dmg "release/Tessera-$version-macOS-arm64.dmg"
+          mv bundles/tessera-android-release/Tessera-Android.apk "release/Tessera-$version-Android.apk"
+          mv bundles/tessera-android-release/signature.txt release/Android-signature.txt
+          cd release
+          for file in *.apk *.exe *.dmg Android-signature.txt; do test -s "$file"; done
+          sha256sum *.apk *.dmg *.exe | tee SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tessera-installers
+          path: release/
+          if-no-files-found: error

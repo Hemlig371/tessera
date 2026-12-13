@@ -30,12 +30,16 @@ jobs:
           echo "$(dirname "$sdkmanager_bin")" >> "$GITHUB_PATH"
           "$sdkmanager_bin" 'platforms;android-36' 'build-tools;36.0.0'
       - run: npm ci
-      - run: npm test
-      - run: npm run build:android
+      - uses: actions/download-artifact@v4
+        if: inputs.exchange
+        with: {name: tessera-web, path: dist}
+      - run: npm run build
+        if: ${{ !inputs.exchange }}
+      - run: npx cap sync android
+      - run: node scripts/gradle.mjs :app:test :app:assembleDebug :app:assembleRelease
       - name: Build and sign a standalone release
         run: |
           set -euo pipefail
-          (cd android && ./gradlew :app:assembleRelease)
           tools="$ANDROID_HOME/build-tools/36.0.0"
           key_dir=$(mktemp -d "$RUNNER_TEMP/tessera-sign.XXXXXXXX")
           trap 'rm -rf "$key_dir"' EXIT
@@ -52,6 +56,7 @@ jobs:
           cert=$(keytool -exportcert -keystore "$key_dir/key.p12" -storepass:env SIGN_PASS -alias tessera | sha256sum | cut -d' ' -f1)
           grep -Fx "Signer #1 certificate SHA-256 digest: $cert" release/signature.txt
           "$tools/aapt" dump badging "$apk" > "$key_dir/badging"
+          grep -F "versionCode='33' versionName='$(jq -r .version package.json)'" "$key_dir/badging"
           if grep -q '^application-debuggable' "$key_dir/badging"; then exit 1; fi
           (cd release && sha256sum Tessera-Android.apk | tee SHA256SUMS)
       - name: Enable KVM

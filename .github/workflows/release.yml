@@ -11,7 +11,7 @@ on:
         required: true
         type: string
       version:
-        description: Installer version, for example 1.0.0
+        description: Installer version, for example 1.3.0
         required: true
         type: string
 permissions:
@@ -29,8 +29,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       ACCEPTANCE_RUN: ${{ inputs.run || github.event.workflow_run.id }}
-      RELEASE_VERSION: '1.2.0'
-      VERSION: ${{ inputs.version || '1.2.0' }}
+      RELEASE_VERSION: '1.3.0'
+      VERSION: ${{ inputs.version || '1.3.0' }}
     steps:
       - name: Verify the green acceptance run
         id: acceptance
@@ -43,6 +43,7 @@ jobs:
             .head_repository.full_name == $repo and (.event == "push" or .event == "workflow_dispatch")
           ' <<< "$run"
           sha=$(jq -er .head_sha <<< "$run")
+          [[ "$sha" == "$GITHUB_SHA" && "$sha" == "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" ]]
           tested_version=$(gh api "repos/$GH_REPO/contents/package.json?ref=$sha" --jq .content | base64 --decode | jq -er .version)
           if [[ "$GITHUB_EVENT_NAME" == workflow_run && "$tested_version" != "$RELEASE_VERSION" ]]; then
             echo "No automatic release for the tested version $tested_version"
@@ -57,14 +58,14 @@ jobs:
       - name: Download the verified install bundles
         if: steps.acceptance.outputs.sha != ''
         run: |
-          gh run download "$ACCEPTANCE_RUN" -D bundles -n tessera-android-release -n tessera-windows -n tessera-macos
-          (cd bundles/tessera-android-release && sha256sum --check SHA256SUMS)
-          mkdir release
-          mv bundles/tessera-windows/nsis/*_"$VERSION"_x64-setup.exe "release/Tessera-$VERSION-Windows-x64.exe"
-          mv bundles/tessera-macos/dmg/*_"$VERSION"_aarch64.dmg "release/Tessera-$VERSION-macOS-arm64.dmg"
-          mv bundles/tessera-android-release/Tessera-Android.apk "release/Tessera-$VERSION-Android.apk"
-          mv bundles/tessera-android-release/signature.txt release/Android-signature.txt
-          (cd release && sha256sum *.apk *.dmg *.exe > SHA256SUMS && sha256sum --check SHA256SUMS)
+          gh run download "$ACCEPTANCE_RUN" -D release -n tessera-installers
+          cd release
+          for name in Windows-x64.exe macOS-arm64.dmg Android.apk; do
+            test -s "Tessera-$VERSION-$name"
+          done
+          test -s Android-signature.txt
+          sha256sum *.apk *.dmg *.exe | diff - SHA256SUMS
+          sha256sum --check SHA256SUMS
       - name: Publish on GitHub
         if: steps.acceptance.outputs.sha != ''
         env:
@@ -76,9 +77,10 @@ jobs:
           NOTES
           if [[ "$VERSION" == "$RELEASE_VERSION" ]]; then
             cat >> notes.md <<'NOTES'
-          - Ускорены проверка рабочей папки, упаковка и сжатие пакетов.
-          - Переиспользуются соединения SMTP и IMAP; подтверждённые части не отправляются повторно после частичного сбоя.
-          - Оптимизированы журнал синхронизации и хранение незавершённых передач. Сохранено чтение прежних форматов писем.
+          - Ускорена синхронизация папок с большой историей изменений. При передаче крупных файлов требуется меньше памяти.
+          - История обрабатывается выборочно. Существующий журнал обновляется автоматически.
+          - После прерывания обмена Tessera сверяет уже записанные изменения. Это помогает сохранить одинаковые версии на устройствах и избежать возврата удалённых файлов.
+          - В установщики Windows и macOS включён curl для резервной отправки почты. Отдельная установка не требуется.
 
           NOTES
           fi

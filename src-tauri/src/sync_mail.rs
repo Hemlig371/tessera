@@ -516,7 +516,7 @@ mod tests{
     fn native_mail_session_roundtrip(){
         let dir=tempfile::tempdir().unwrap();
         let mut args=json!({"smtpHost":"localhost","smtpPort":3465,"imapHost":"localhost","imapPort":3993,
-          "user":"sync","password":"ci-password","address":"sync@localhost","kind":"packet",
+          "user":"session","password":"ci-password","address":"session@localhost","kind":"packet",
           "source":"12345678-1234-4123-8123-123456789abc","id":"87654321-4321-4433-8433-123456789abc",
           "offset":-1,"payload":"c2Vzc2lvbi1maXh0dXJl","afterUid":0,"limit":16,
           "sessionId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"});
